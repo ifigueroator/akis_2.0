@@ -1,0 +1,200 @@
+"""Cliente LLM remoto (Odonato Ollama) y gestor de tareas asíncronas con circuit breaker."""
+
+import asyncio
+from dataclasses import dataclass, field
+from enum import Enum
+import time
+from typing import Dict, Optional
+from uuid import uuid4
+import httpx
+
+from src.core.errors import DependencyUnavailableError, OperationTimeoutError
+from src.core.events import BoundedEventBus, Event, EventPriority
+from src.core.logging import get_logger
+from src.interfaces.ai import AIRequest, AIResponse, IRemoteAIClient
+
+logger = get_logger("cognitive.remote_tasks")
+
+
+class RemoteTaskState(str, Enum):
+    PENDING = "pending"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+@dataclass
+class RemoteTaskRecord:
+    task_id: str
+    person_id: Optional[str]
+    prompt: str
+    state: RemoteTaskState = RemoteTaskState.PENDING
+    response_text: Optional[str] = None
+    error: Optional[str] = None
+    created_at: float = field(default_factory=time.monotonic)
+
+
+class RemoteOdonatoLLMClient:
+    """Cliente hacia Ollama en Odonato (192.168.1.35:11434) con timeout y circuit breaker."""
+
+    def __init__(
+        self,
+        base_url: str = "http://192.168.1.35:11434",
+        model: str = "gemma3:4b-it-qat",
+        timeout_s: float = 30.0,
+        failure_threshold: int = 3,
+        cooldown_s: float = 30.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout_s = timeout_s
+        self.failure_threshold = failure_threshold
+        self.cooldown_s = cooldown_s
+        self._http: Optional[httpx.AsyncClient] = None
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+
+    def is_circuit_open(self) -> bool:
+        return time.monotonic() < self._circuit_open_until
+
+    async def start(self) -> None:
+        if self._http is None:
+            self._http = httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout_s)
+
+    async def stop(self) -> None:
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+
+    async def generate(self, request: AIRequest) -> AIResponse:
+        if self.is_circuit_open():
+            raise DependencyUnavailableError("Circuit breaker abierto para Odonato LLM", dependency="odonato_llm")
+        if self._http is None:
+            await self.start()
+        assert self._http is not None
+
+        messages = []
+        if request.system_prompt:
+            messages.append({"role": "system", "content": request.system_prompt})
+        messages.append({"role": "user", "content": request.prompt})
+
+        t0 = time.perf_counter()
+        try:
+            resp = await self._http.post(
+                "/api/chat",
+                json={
+                    "model": self.model,
+                    "messages": messages,
+                    "stream": False,
+                    "options": {"temperature": 0.4},
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            text = str(data.get("message", {}).get("content", "")).strip()
+            self._consecutive_failures = 0
+            return AIResponse(
+                text=text,
+                model=self.model,
+                source="odonato",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+        except httpx.TimeoutException as exc:
+            self._record_failure()
+            raise OperationTimeoutError("Timeout en Odonato LLM remoto", timeout_s=self.timeout_s) from exc
+        except Exception as exc:
+            self._record_failure()
+            raise DependencyUnavailableError(f"Odonato LLM no disponible: {exc}", dependency="odonato_llm") from exc
+
+    async def embed_text(self, text: str) -> list[float]:
+        return []
+
+    def _record_failure(self) -> None:
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= self.failure_threshold:
+            self._circuit_open_until = time.monotonic() + self.cooldown_s
+            logger.warning(f"Circuit breaker abierto para Odonato LLM por {self.cooldown_s}s")
+
+
+class RemoteTaskManager:
+    """Ejecuta consultas remotas en segundo plano sin bloquear voz ni funciones locales."""
+
+    def __init__(self, remote_ai: IRemoteAIClient, bus: BoundedEventBus, max_active_tasks: int = 4) -> None:
+        self.remote_ai = remote_ai
+        self.bus = bus
+        self.max_active_tasks = max_active_tasks
+        self._tasks: Dict[str, asyncio.Task[None]] = {}
+        self.records: Dict[str, RemoteTaskRecord] = {}
+
+    def pending_records(self, person_id: Optional[str] = None) -> list[RemoteTaskRecord]:
+        """Devuelve las consultas remotas aún en curso (filtradas por usuario si aplica)."""
+        return [
+            r
+            for r in self.records.values()
+            if r.state == RemoteTaskState.PENDING and (person_id is None or r.person_id == person_id)
+        ]
+
+    def pending_count(self) -> int:
+        return sum(1 for r in self.records.values() if r.state == RemoteTaskState.PENDING)
+
+    async def submit(self, request: AIRequest) -> str:
+        active = sum(1 for t in self._tasks.values() if not t.done())
+        if active >= self.max_active_tasks:
+            raise DependencyUnavailableError("Demasiadas consultas remotas activas", dependency="remote_task_manager")
+
+        task_id = uuid4().hex[:10]
+        rec = RemoteTaskRecord(task_id=task_id, person_id=request.person_id, prompt=request.prompt)
+        self.records[task_id] = rec
+        self._tasks[task_id] = asyncio.create_task(self._run_task(task_id, request), name=f"akis-remote-{task_id}")
+        return task_id
+
+    async def cancel(self, task_id: str) -> bool:
+        task = self._tasks.get(task_id)
+        if task is not None and not task.done():
+            task.cancel()
+            rec = self.records[task_id]
+            rec.state = RemoteTaskState.CANCELLED
+            return True
+        return False
+
+    async def cancel_all(self) -> None:
+        for tid in list(self._tasks.keys()):
+            await self.cancel(tid)
+
+    async def _run_task(self, task_id: str, request: AIRequest) -> None:
+        rec = self.records[task_id]
+        try:
+            resp = await self.remote_ai.generate(request)
+            rec.state = RemoteTaskState.COMPLETED
+            rec.response_text = resp.text
+            await self.bus.publish(
+                Event(
+                    topic="REMOTE_QUERY_COMPLETED",
+                    payload={
+                        "task_id": task_id,
+                        "person_id": request.person_id,
+                        "text": resp.text,
+                        "source": "odonato",
+                        "model": resp.model,
+                    },
+                    priority=EventPriority.NORMAL,
+                )
+            )
+        except asyncio.CancelledError:
+            rec.state = RemoteTaskState.CANCELLED
+            raise
+        except Exception as exc:
+            rec.state = RemoteTaskState.FAILED
+            rec.error = str(exc)
+            await self.bus.publish(
+                Event(
+                    topic="REMOTE_QUERY_FAILED",
+                    payload={
+                        "task_id": task_id,
+                        "person_id": request.person_id,
+                        "error": str(exc),
+                    },
+                    priority=EventPriority.NORMAL,
+                )
+            )
+

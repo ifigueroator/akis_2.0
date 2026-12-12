@@ -1,0 +1,17 @@
+[Unit]
+Description=AKIS 2.0 - Robot Asistente Inteligente (Radxa Rock 4D)
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+User=radxa
+WorkingDirectory=/home/radxa/akis-2.0
+Environment=PYTHONPATH=/home/radxa/akis-2.0:/usr/lib/python3/dist-packages
+ExecStart=/home/radxa/akis-2.0/.venv/bin/python -m src.main
+Restart=always
+RestartSec=5
+TimeoutStopSec=8
+
+[Install]
+WantedBy=multi-user.target
+

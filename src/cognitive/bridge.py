@@ -1,0 +1,173 @@
+"""CognitiveContextBridge: recupera perfil y memorias autorizadas sin fuga entre usuarios."""
+
+import json
+from typing import Any, Dict, List, Optional, Protocol, Sequence
+import numpy as np
+
+from src.biometrics.session import ActiveSession
+from src.core.errors import SecurityBoundaryError
+from src.core.logging import get_logger
+from src.interfaces.biometrics import IdentityState
+from src.interfaces.odonato import CognitiveContext
+from src.memory.cache_db import AkisCacheDB
+from src.memory.outbox import LocalOutboxQueue
+
+logger = get_logger("cognitive.bridge")
+
+
+class CognitiveRemoteSource(Protocol):
+    async def embed_text(self, text: str) -> List[float]: ...
+    async def fetch_profile(self, person_id: str) -> Optional[Dict[str, Any]]: ...
+    async def search_memories(
+        self,
+        person_id: str,
+        query_embedding_1536: Sequence[float],
+        *,
+        top_k: int = 5,
+        min_similarity: float = 0.35,
+    ) -> List[Dict[str, Any]]: ...
+
+
+def _parse_json_list(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return []
+    if not isinstance(raw, list):
+        return []
+    return [str(x) for x in raw if str(x).strip()]
+
+
+class CognitiveContextBridge:
+    """Resuelve perfil y memorias exclusivamente para la persona activa y autorizada."""
+
+    def __init__(
+        self,
+        cache: AkisCacheDB,
+        outbox: LocalOutboxQueue,
+        remote: Optional[CognitiveRemoteSource] = None,
+        top_k: int = 5,
+        min_similarity: float = 0.35,
+    ) -> None:
+        self.cache = cache
+        self.outbox = outbox
+        self.remote = remote
+        self.top_k = top_k
+        self.min_similarity = min_similarity
+
+    async def resolve_context(
+        self,
+        session: Optional[ActiveSession],
+        query: str,
+        *,
+        use_remote_memory: bool = False,
+    ) -> CognitiveContext:
+        """Devuelve contexto cognitivo aislado por person_id; invitados reciben contexto neutro."""
+        if (
+            session is None
+            or not session.person_id
+            or session.state not in (IdentityState.KNOWN, IdentityState.AUTHENTICATED)
+        ):
+            return CognitiveContext(person_id="guest")
+
+        person_id = session.person_id
+        # Verificar vigencia en caché local (si fue revocado, no entregar contexto)
+        role = await self.cache.get_user_role(person_id)
+        if role is None:
+            return CognitiveContext(person_id="guest")
+
+        profile: Optional[Dict[str, Any]] = None
+        memories: List[str] = []
+
+        if use_remote_memory and self.remote is not None:
+            try:
+                profile = await self.remote.fetch_profile(person_id)
+                if profile is not None:
+                    await self.cache.upsert_cognitive_profiles([profile])
+                q_vec = await self.remote.embed_text(query)
+                mem_rows = await self.remote.search_memories(
+                    person_id,
+                    q_vec,
+                    top_k=self.top_k,
+                    min_similarity=self.min_similarity,
+                )
+                memories = [str(m["memory_text"]) for m in mem_rows if str(m.get("user_id")) == person_id]
+            except Exception as exc:
+                logger.warning(f"Fallo recuperando contexto remoto (usando caché local): {exc}")
+                profile = None
+
+        if profile is None:
+            profile = await self.cache.get_cognitive_profile(person_id)
+
+        if not memories:
+            memories = await self._search_local_memories(person_id, query)
+
+        if profile is None:
+            return CognitiveContext(person_id=person_id, memories=memories)
+
+        return CognitiveContext(
+            person_id=person_id,
+            preferred_tone=str(profile.get("preferred_tone") or "warm"),
+            verbosity_level=int(profile.get("verbosity_level") or 2),
+            bio_summary=str(profile.get("bio_summary") or ""),
+            facts=_parse_json_list(profile.get("facts")),
+            negative_guidelines=_parse_json_list(profile.get("negative_guidelines")),
+            memories=memories,
+        )
+
+    async def _search_local_memories(self, person_id: str, query: str) -> List[str]:
+        rows = await self.cache.list_user_memories(person_id, limit=100)
+        if not rows:
+            return []
+        terms = [t.lower() for t in query.split() if len(t) >= 3]
+        if not terms:
+            return [r["memory_text"] for r in rows[: self.top_k]]
+
+        scored: List[tuple[int, str]] = []
+        for r in rows:
+            text = str(r["memory_text"])
+            low = text.lower()
+            hits = sum(1 for t in terms if t in low)
+            if hits > 0:
+                scored.append((hits, text))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        if scored:
+            return [t for _, t in scored[: self.top_k]]
+        return [r["memory_text"] for r in rows[: min(2, self.top_k)]]
+
+    async def record_memory(
+        self,
+        session: Optional[ActiveSession],
+        memory_text: str,
+        *,
+        source: str = "akis_conversation",
+        consent_granted: bool = False,
+        retention_days: int = 365,
+    ) -> str:
+        """Encola un recuerdo nuevo solo si hay sesión válida, consentimiento y aprendizaje activo."""
+        if session is None or not session.person_id or session.state != IdentityState.AUTHENTICATED:
+            raise SecurityBoundaryError("Registrar recuerdos requiere sesión AUTHENTICATED")
+        if not consent_granted:
+            raise SecurityBoundaryError("No se puede almacenar recuerdo sin consentimiento explícito")
+
+        profile = await self.cache.get_cognitive_profile(session.person_id)
+        if profile and profile.get("is_learning_paused"):
+            raise SecurityBoundaryError("Aprendizaje cognitivo pausado para este usuario")
+
+        return await self.outbox.enqueue(
+            "robot_memory",
+            {
+                "user_id": session.person_id,
+                "memory_text": memory_text.strip(),
+                "metadata": {
+                    "source": source,
+                    "consent_granted": True,
+                    "retention_days": retention_days,
+                },
+            },
+            person_id=session.person_id,
+        )
+

@@ -1,0 +1,329 @@
+"""Punto de entrada de AKIS 2.0 (modo smoke para pruebas y modo daemon interactivo)."""
+
+import asyncio
+from dataclasses import dataclass
+import signal
+from typing import Optional
+
+import uvicorn
+
+from config.settings import AkisSettings, get_settings
+from src.ai_local import LocalAIService, LocalOllamaClient, RkllmLocalClient
+from src.audio import AlsaAudioCapture, EnergyVAD, VoiceTurnManager
+from src.biometrics import BiometricMatcher, FaceApiExtractor, PassiveLivenessEvaluator
+from src.biometrics.session import IdentitySessionManager
+from src.camera import GStreamerCameraService
+from src.cognitive import (
+    CognitiveContextBridge,
+    ConversationOrchestrator,
+    OdonatoCognitiveClient,
+    QueryRouter,
+    RemoteOdonatoLLMClient,
+    RemoteTaskManager,
+)
+from src.core import (
+    BoundedEventBus,
+    ComponentHealth,
+    HealthRegistry,
+    HealthState,
+    ServiceSupervisor,
+    configure_logging,
+    get_logger,
+)
+from src.core.http_api import create_akis_http_app
+from src.coordinator import AkisInteractiveCoordinator
+from src.display import DisplayService, ILI9488SpiBackend, NullDisplayBackend
+from src.interfaces import NullRoboticsController
+from src.memory import AkisCacheDB, LocalOutboxQueue
+from src.odonato_client import BiometricSyncService, OdonatoBiometricClient
+from src.routines import ReminderService, RoutineManager
+from src.speech import HybridWhisperRknnSTT, PiperTTS, VoicePipelineService, WhisperCliSTT
+from src.vision import FaceQualityAssessor, RetinaFaceRKNNDetector
+
+
+@dataclass
+class AkisRuntime:
+    settings: AkisSettings
+    bus: BoundedEventBus
+    health: HealthRegistry
+    supervisor: ServiceSupervisor
+    robotics: NullRoboticsController
+
+
+def build_runtime(settings: AkisSettings | None = None) -> AkisRuntime:
+    """Construye la infraestructura base de AKIS 2.0 sin acoplar hardware físico."""
+    cfg = settings or get_settings()
+    configure_logging(level=cfg.akis_log_level, json_format=cfg.akis_log_json)
+    logger = get_logger("main")
+
+    bus = BoundedEventBus(
+        maxsize=cfg.akis_event_queue_maxsize,
+        handler_timeout_s=cfg.akis_default_task_timeout_s,
+    )
+    health = HealthRegistry()
+    supervisor = ServiceSupervisor(
+        startup_timeout_s=cfg.akis_default_task_timeout_s,
+        shutdown_timeout_s=cfg.akis_shutdown_timeout_s,
+    )
+    robotics = NullRoboticsController()
+
+    health.register(
+        "event_bus",
+        lambda: ComponentHealth(
+            name="event_bus",
+            state=HealthState.HEALTHY,
+            detail=f"qsize={bus.qsize}",
+        ),
+    )
+    health.register(
+        "robotics_interface",
+        lambda: ComponentHealth(
+            name="robotics_interface",
+            state=HealthState.HEALTHY,
+            detail="null_controller (deferred to phase 12)",
+        ),
+    )
+
+    logger.info("Infraestructura base AKIS 2.0 inicializada")
+    return AkisRuntime(
+        settings=cfg,
+        bus=bus,
+        health=health,
+        supervisor=supervisor,
+        robotics=robotics,
+    )
+
+
+async def run_smoke_cycle(settings: AkisSettings | None = None) -> dict[str, object]:
+    """Ejecuta un ciclo controlado de arranque, chequeo de salud y apagado limpio."""
+    runtime = build_runtime(settings)
+    await runtime.bus.start()
+    await runtime.supervisor.start_all()
+    snapshot = await runtime.health.evaluate_all()
+    await runtime.supervisor.stop_all()
+    await runtime.bus.stop(drain_timeout_s=runtime.settings.akis_shutdown_timeout_s)
+    return snapshot
+
+
+async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
+    """Ejecuta AKIS 2.0 como servicio interactivo continuo en la Radxa Rock 4D."""
+    cfg = settings or get_settings()
+    rt = build_runtime(cfg)
+    logger = get_logger("daemon")
+
+    cache = AkisCacheDB(db_path=cfg.akis_cache_db_path, offline_ttl_s=cfg.akis_offline_permission_ttl_s)
+    await cache.initialize()
+    outbox = LocalOutboxQueue(cache, max_retries=cfg.akis_outbox_max_retries)
+
+    odonato_bio = OdonatoBiometricClient(
+        api_url=cfg.odonato_api_url,
+        db_dsn=cfg.odonato_db_dsn.get_secret_value(),
+        timeout_s=cfg.akis_remote_timeout_s,
+    )
+    await odonato_bio.start()
+    sync_svc = BiometricSyncService(remote=odonato_bio, cache=cache, outbox=outbox)
+    rt.health.register("biometric_sync", sync_svc.health_check)
+
+    odonato_cog = OdonatoCognitiveClient(
+        ollama_url=cfg.odonato_ollama_url,
+        embedding_model=cfg.akis_semantic_embedding_model,
+        embedding_dim=cfg.akis_semantic_embedding_dim,
+        db_dsn=cfg.odonato_db_dsn.get_secret_value(),
+        timeout_s=cfg.akis_remote_timeout_s,
+    )
+    await odonato_cog.start()
+
+    camera = GStreamerCameraService(
+        primary_device=cfg.akis_camera_device,
+        fallback_device=cfg.akis_camera_fallback_device,
+        width=cfg.akis_camera_width,
+        height=cfg.akis_camera_height,
+        fps=cfg.akis_camera_fps,
+        npu_size=cfg.akis_camera_npu_size,
+        buffer_maxsize=cfg.akis_camera_buffer_maxsize,
+        reconnect_delay_s=cfg.akis_camera_reconnect_delay_s,
+        read_timeout_s=cfg.akis_camera_read_timeout_s,
+    )
+    rt.supervisor.register(camera)
+    rt.health.register("camera", camera.health_check)
+
+    spi_backend = ILI9488SpiBackend(
+        spi_bus=cfg.akis_display_spi_bus,
+        spi_device=cfg.akis_display_spi_device,
+        spi_speed_hz=cfg.akis_display_spi_speed_hz,
+        gpio_chip=cfg.akis_display_gpio_chip,
+        rst_line=cfg.akis_display_rst_pin,
+        dc_line=cfg.akis_display_dc_pin,
+    )
+    display = DisplayService(backend=spi_backend if cfg.akis_env == "production" else NullDisplayBackend())
+    rt.supervisor.register(display)
+    rt.health.register("display", display.health_check)
+
+    local_ollama = LocalOllamaClient(
+        base_url=cfg.akis_local_ollama_url,
+        model=cfg.akis_local_llm_model,
+        timeout_s=cfg.akis_local_llm_timeout_s,
+        max_concurrency=cfg.akis_local_ai_max_concurrency,
+    )
+    local_llm = (
+        RkllmLocalClient(
+            model_path=cfg.akis_rkllm_model_path,
+            lib_path=cfg.akis_rkllm_lib_path,
+            fallback_client=local_ollama,
+        )
+        if cfg.akis_rkllm_enabled
+        else local_ollama
+    )
+    await local_llm.start()
+    local_ai = LocalAIService(llm_client=local_llm, thermal_throttle_c=cfg.akis_thermal_throttle_c)
+    rt.health.register("local_ai", local_ai.health_check)
+
+    remote_llm = RemoteOdonatoLLMClient(
+        base_url=cfg.odonato_ollama_url,
+        model=cfg.akis_remote_llm_model,
+        timeout_s=cfg.akis_remote_llm_timeout_s,
+        failure_threshold=cfg.akis_circuit_breaker_failures,
+        cooldown_s=cfg.akis_circuit_breaker_cooldown_s,
+    )
+    await remote_llm.start()
+    remote_tasks = RemoteTaskManager(remote_ai=remote_llm, bus=rt.bus)
+
+    bridge = CognitiveContextBridge(
+        cache=cache,
+        outbox=outbox,
+        remote=odonato_cog,
+        top_k=cfg.akis_memory_top_k,
+        min_similarity=cfg.akis_memory_min_similarity,
+    )
+    orchestrator = ConversationOrchestrator(
+        router=QueryRouter(),
+        local_ai=local_ai,
+        cognitive_bridge=bridge,
+        remote_tasks=remote_tasks,
+        is_odonato_online_fn=lambda: sync_svc.is_online and not remote_llm.is_circuit_open(),
+    )
+
+    capture = AlsaAudioCapture(
+        device=cfg.akis_audio_capture_device,
+        fallback_device=cfg.akis_audio_capture_fallback,
+        sample_rate=cfg.akis_audio_sample_rate,
+    )
+    vad = EnergyVAD(rms_threshold=cfg.akis_vad_rms_threshold)
+    turns = VoiceTurnManager(
+        sample_rate=cfg.akis_audio_sample_rate,
+        silence_timeout_s=cfg.akis_vad_silence_timeout_s,
+        barge_in_frames=8,
+    )
+    cli_stt = WhisperCliSTT(binary=cfg.akis_stt_binary, model_path=cfg.akis_stt_model_path)
+    stt = (
+        HybridWhisperRknnSTT(
+            model_dir=cfg.akis_stt_rknn_dir,
+            fallback_stt=cli_stt,
+            python_binary=cfg.akis_stt_python_binary,
+        )
+        if cfg.akis_stt_rknn_dir
+        else cli_stt
+    )
+    tts = PiperTTS(
+        model_path=cfg.akis_tts_model_path,
+        playback_device=cfg.akis_audio_playback_device,
+        fallback_playback_device=cfg.akis_audio_playback_fallback,
+        piper_binary=cfg.akis_tts_binary,
+    )
+    voice = VoicePipelineService(
+        capture=capture,
+        vad=vad,
+        turns=turns,
+        stt=stt,
+        tts=tts,
+        bus=rt.bus,
+        sample_rate=cfg.akis_audio_sample_rate,
+        wake_word=cfg.akis_wake_word,
+        followup_window_s=cfg.akis_wake_followup_s,
+    )
+
+    coordinator = AkisInteractiveCoordinator(
+        bus=rt.bus,
+        orchestrator=orchestrator,
+        display=display,
+        sessions=IdentitySessionManager(cache=cache, session_ttl_s=cfg.akis_identity_session_ttl_s),
+        cache=cache,
+        sync_svc=sync_svc,
+        routines=RoutineManager(),
+        reminders=ReminderService(cache=cache),
+        voice=voice,
+        camera=camera,
+        detector=RetinaFaceRKNNDetector(model_path=cfg.akis_retinaface_model_path),
+        face_extractor=FaceApiExtractor(
+            models_dir=cfg.akis_face_api_models_dir,
+            modules_dir=cfg.akis_face_api_modules_dir,
+        ),
+        quality=FaceQualityAssessor(min_face_px=cfg.akis_face_min_px),
+        liveness=PassiveLivenessEvaluator(),
+        matcher=BiometricMatcher(
+            cosine_threshold=cfg.akis_face_cosine_threshold,
+            l2_threshold=cfg.akis_face_l2_threshold,
+        ),
+    )
+
+    app = create_akis_http_app(
+        health_eval_fn=rt.health.evaluate_all,
+        chat_handler_fn=lambda text, speak: coordinator.handle_user_text(text, speak=speak),
+        api_token=cfg.akis_api_token.get_secret_value(),
+    )
+    uv_config = uvicorn.Config(app, host=cfg.akis_http_host, port=cfg.akis_http_port, log_level="warning")
+    server = uvicorn.Server(uv_config)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop_event.set)
+
+    async def _sync_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                await sync_svc.sync_once()
+            except Exception as exc:
+                logger.warning(f"Sync periódico en modo offline: {exc}")
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=cfg.akis_sync_interval_s)
+            except asyncio.TimeoutError:
+                pass
+
+    await rt.bus.start()
+    await rt.supervisor.start_all()
+    await coordinator.start()
+    if local_llm.active_device() != "npu":
+        asyncio.create_task(local_ollama.warm_up(), name="akis-ollama-warmup")
+    sync_task = asyncio.create_task(_sync_loop(), name="akis-sync-loop")
+    http_task = asyncio.create_task(server.serve(), name="akis-http-server")
+    logger.info(f"AKIS 2.0 interactivo activo en http://{cfg.akis_http_host}:{cfg.akis_http_port}")
+
+    try:
+        await stop_event.wait()
+    finally:
+        server.should_exit = True
+        sync_task.cancel()
+        for t in (sync_task, http_task):
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+        await remote_tasks.cancel_all()
+        await coordinator.stop()
+        await rt.supervisor.stop_all()
+        await rt.bus.stop(drain_timeout_s=cfg.akis_shutdown_timeout_s)
+        await remote_llm.stop()
+        await local_llm.stop()
+        await odonato_cog.stop()
+        await odonato_bio.stop()
+        await cache.close()
+        logger.info("AKIS 2.0 daemon detenido limpiamente")
+
+
+def main() -> None:
+    asyncio.run(run_daemon())
+
+
+if __name__ == "__main__":
+    main()
