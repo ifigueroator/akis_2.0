@@ -275,7 +275,7 @@ class PiperTTS:
                         pass
                 self._aplay_proc = None
                 raise
-            if aplay.returncode == 0:
+            if aplay.returncode == 0 or not self._speaking:
                 return
             err_txt = stderr.decode("utf-8", errors="ignore").strip()
             logger.warning(f"aplay fallo en {dev} ({aplay.returncode}): {err_txt}")

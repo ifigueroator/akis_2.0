@@ -1,5 +1,6 @@
 """CognitiveContextBridge: recupera perfil y memorias autorizadas sin fuga entre usuarios."""
 
+from datetime import datetime
 import json
 from typing import Any, Dict, List, Optional, Protocol, Sequence
 import numpy as np
@@ -146,10 +147,16 @@ class CognitiveContextBridge:
         source: str = "akis_conversation",
         consent_granted: bool = False,
         retention_days: int = 365,
+        metadata: Optional[Dict[str, Any]] = None,
+        created_at: Optional[datetime] = None,
     ) -> str:
-        """Encola un recuerdo nuevo solo si hay sesión válida, consentimiento y aprendizaje activo."""
-        if session is None or not session.person_id or session.state != IdentityState.AUTHENTICATED:
-            raise SecurityBoundaryError("Registrar recuerdos requiere sesión AUTHENTICATED")
+        """Guarda un recuerdo en SQLite local y lo encola en outbox si hay sesión válida y aprendizaje activo."""
+        if (
+            session is None
+            or not session.person_id
+            or session.state not in (IdentityState.KNOWN, IdentityState.AUTHENTICATED)
+        ):
+            raise SecurityBoundaryError("Registrar recuerdos requiere sesión KNOWN o AUTHENTICATED")
         if not consent_granted:
             raise SecurityBoundaryError("No se puede almacenar recuerdo sin consentimiento explícito")
 
@@ -157,17 +164,50 @@ class CognitiveContextBridge:
         if profile and profile.get("is_learning_paused"):
             raise SecurityBoundaryError("Aprendizaje cognitivo pausado para este usuario")
 
+        meta = {
+            "source": source,
+            "consent_granted": True,
+            "retention_days": retention_days,
+            **(metadata or {}),
+        }
+        clean_text = memory_text.strip()
+        await self.cache.insert_local_memory(
+            session.person_id,
+            clean_text,
+            metadata=meta,
+            created_at=created_at,
+        )
         return await self.outbox.enqueue(
             "robot_memory",
             {
                 "user_id": session.person_id,
-                "memory_text": memory_text.strip(),
-                "metadata": {
-                    "source": source,
-                    "consent_granted": True,
-                    "retention_days": retention_days,
-                },
+                "memory_text": clean_text,
+                "metadata": meta,
             },
             person_id=session.person_id,
+        )
+
+    async def search_past_conversations(
+        self,
+        session: Optional[ActiveSession],
+        *,
+        start_utc: Optional[datetime] = None,
+        end_utc: Optional[datetime] = None,
+        topic: Optional[str] = None,
+        limit: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Recupera conversaciones pasadas locales aisladas por person_id."""
+        if (
+            session is None
+            or not session.person_id
+            or session.state not in (IdentityState.KNOWN, IdentityState.AUTHENTICATED)
+        ):
+            return []
+        return await self.cache.search_memories_by_range(
+            session.person_id,
+            start_utc=start_utc,
+            end_utc=end_utc,
+            topic=topic,
+            limit=limit,
         )
 

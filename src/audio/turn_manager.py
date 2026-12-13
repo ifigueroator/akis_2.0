@@ -1,8 +1,9 @@
 """Gestión de turnos conversacionales por voz e interrupción (barge-in)."""
 
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Deque, Optional
 
 
 class TurnState(str, Enum):
@@ -16,6 +17,7 @@ class TurnState(str, Enum):
 class TurnAction:
     barge_in: bool = False
     completed_utterance: Optional[bytes] = None
+    started_listening: bool = False
 
 
 class VoiceTurnManager:
@@ -28,6 +30,7 @@ class VoiceTurnManager:
         min_speech_s: float = 0.25,
         max_utterance_s: float = 12.0,
         barge_in_frames: int = 3,
+        pre_roll_chunks: int = 12,
     ) -> None:
         self.sample_rate = sample_rate
         self.silence_timeout_s = silence_timeout_s
@@ -37,6 +40,7 @@ class VoiceTurnManager:
 
         self.state = TurnState.IDLE
         self._buffer = bytearray()
+        self._pre_roll: Deque[bytes] = deque(maxlen=max(0, pre_roll_chunks))
         self._silence_elapsed_s = 0.0
         self._speaking_speech_streak = 0
 
@@ -77,8 +81,12 @@ class VoiceTurnManager:
         if self.state == TurnState.IDLE:
             if is_speech:
                 self.state = TurnState.LISTENING
-                self._buffer = bytearray(pcm_chunk)
+                self._buffer = bytearray(b"".join(self._pre_roll))
+                self._buffer.extend(pcm_chunk)
+                self._pre_roll.clear()
                 self._silence_elapsed_s = 0.0
+                return TurnAction(started_listening=True)
+            self._pre_roll.append(pcm_chunk)
             return TurnAction()
 
         # Estado LISTENING

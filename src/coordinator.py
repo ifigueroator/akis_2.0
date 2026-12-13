@@ -2,7 +2,8 @@
 
 import asyncio
 import re
-from typing import Any, Dict, Optional
+import time
+from typing import Any, Dict, List, Optional
 import numpy as np
 
 from src.biometrics import BiometricMatcher, FaceApiExtractor, PassiveLivenessEvaluator
@@ -24,6 +25,10 @@ logger = get_logger("core.coordinator")
 
 _PENDING_QUERY_RE = re.compile(
     r"\b(qu[eé]\s+preguntas|cu[aá]les\s+(?:fueron|son)\s+(?:las\s+)?preguntas|preguntas\s+pendientes|qu[eé]\s+est[aá]s\s+buscando|en\s+b[uú]squeda)\b",
+    re.IGNORECASE,
+)
+_RESUME_RE = re.compile(
+    r"^\s*(?:robot[\s,]*)?(?:contin[uú]a|sigue(?:\s+con\s+eso)?|retoma(?:\s+eso)?|termina\s+de\s+decir)[\s!.]*$",
     re.IGNORECASE,
 )
 
@@ -81,13 +86,20 @@ class AkisInteractiveCoordinator:
 
         self._vision_task: Optional[asyncio.Task[None]] = None
         self._reminder_task: Optional[asyncio.Task[None]] = None
+        self._mute_reset_task: Optional[asyncio.Task[None]] = None
         self._running = False
         self._turn_lock = asyncio.Lock()
         self._ack_chime = _build_chime_pcm(16000)
+        self._active_sentence_q: Optional[asyncio.Queue[Optional[str]]] = None
+        self._speech_cancelled = False
+        self._interrupted_remainder: List[str] = []
+        self._interrupted_at: float = 0.0
 
+        self.bus.subscribe("VOICE_LISTENING", self._on_voice_listening)
         self.bus.subscribe("VOICE_UTTERANCE_CAPTURED", self._on_utterance_captured)
         self.bus.subscribe("VOICE_TRANSCRIBED", self._on_voice_transcribed)
         self.bus.subscribe("VOICE_IGNORED", self._on_voice_ignored)
+        self.bus.subscribe("VOICE_MUTED", self._on_voice_muted)
         self.bus.subscribe("VOICE_BARGE_IN", self._on_barge_in)
         self.bus.subscribe("REMOTE_QUERY_COMPLETED", self._on_remote_completed)
         self.bus.subscribe("REMOTE_QUERY_FAILED", self._on_remote_failed)
@@ -116,10 +128,12 @@ class AkisInteractiveCoordinator:
                             "¿Está bien esta respuesta?",
                             "Perfecto, quedo atento a tu próxima pregunta.",
                             "¿Quieres que busque más información en Odonato?",
+                            "Hola, ya estoy activo. Estoy listo para comenzar.",
                         ]
                     ),
                     name="akis-tts-preload",
                 )
+            asyncio.create_task(self._speak_welcome(), name="akis-welcome-greeting")
         if self.camera is not None:
             self._vision_task = asyncio.create_task(self._vision_loop(), name="akis-vision-loop")
         self._reminder_task = asyncio.create_task(self._reminder_loop(), name="akis-reminder-loop")
@@ -128,7 +142,7 @@ class AkisInteractiveCoordinator:
 
     async def stop(self) -> None:
         self._running = False
-        for task in (self._vision_task, self._reminder_task):
+        for task in (self._vision_task, self._reminder_task, self._mute_reset_task):
             if task is not None:
                 task.cancel()
                 try:
@@ -152,7 +166,20 @@ class AkisInteractiveCoordinator:
                 self.routines.record_activity(sess.person_id)
 
             await self._update_display(DisplayMode.THINKING, text[:42])
-            if _PENDING_QUERY_RE.search(text):
+            if _RESUME_RE.match(text) and self._interrupted_remainder and (time.monotonic() - self._interrupted_at) <= 120.0:
+                rem = list(self._interrupted_remainder)
+                self._interrupted_remainder.clear()
+                reply = " ".join(rem)
+                source = "local"
+                task_id = None
+                if speak and self.voice is not None:
+                    for s in rem:
+                        await self._update_display(DisplayMode.SPEAKING, s[:42])
+                        try:
+                            await self.voice.speak_response(s)
+                        except Exception:
+                            break
+            elif _PENDING_QUERY_RE.search(text):
                 reply = self._format_pending_questions(sess.person_id if sess else "guest")
                 source = "local"
                 task_id = None
@@ -164,10 +191,16 @@ class AkisInteractiveCoordinator:
                         logger.warning(f"Error en TTS al responder: {exc}")
             elif speak and self.voice is not None:
                 sentence_q: asyncio.Queue[Optional[str]] = asyncio.Queue()
+                self._active_sentence_q = sentence_q
+                self._speech_cancelled = False
                 streamed_any = False
 
                 async def _enqueue_sentence(sentence: str) -> None:
                     nonlocal streamed_any
+                    if self._speech_cancelled:
+                        self._interrupted_remainder.append(sentence)
+                        self._interrupted_at = time.monotonic()
+                        return
                     streamed_any = True
                     await sentence_q.put(sentence)
 
@@ -176,6 +209,11 @@ class AkisInteractiveCoordinator:
                         item = await sentence_q.get()
                         if item is None:
                             break
+                        if self._speech_cancelled:
+                            if item != "¿Está bien esta respuesta?":
+                                self._interrupted_remainder.append(item)
+                                self._interrupted_at = time.monotonic()
+                            continue
                         await self._update_display(DisplayMode.SPEAKING, item[:42])
                         try:
                             await self.voice.speak_response(item)
@@ -192,11 +230,13 @@ class AkisInteractiveCoordinator:
                     reply = result.immediate_text
                     source = result.source
                     task_id = result.remote_task_id
-                    if not streamed_any and reply:
-                        await sentence_q.put(reply)
-                    if result.ask_feedback:
-                        await sentence_q.put("¿Está bien esta respuesta?")
+                    if not self._speech_cancelled:
+                        if not streamed_any and reply:
+                            await sentence_q.put(reply)
+                        if result.ask_feedback:
+                            await sentence_q.put("¿Está bien esta respuesta?")
                 finally:
+                    self._active_sentence_q = None
                     await sentence_q.put(None)
                     await speaker_task
             else:
@@ -225,6 +265,22 @@ class AkisInteractiveCoordinator:
         label = "pregunta en búsqueda" if len(pending) == 1 else "preguntas en búsqueda"
         return f"Tienes {len(pending)} {label}: {items}"
 
+    async def _speak_welcome(self) -> None:
+        if not self._running or self.voice is None:
+            return
+        msg = "Hola, ya estoy activo. Estoy listo para comenzar."
+        await self._update_display(DisplayMode.SPEAKING, msg[:42])
+        try:
+            await self.voice.speak_response(msg)
+        except Exception as exc:
+            logger.debug(f"Saludo de bienvenida omitido: {exc}")
+        if self._running:
+            await self._update_display(DisplayMode.IDLE, "Listo para conversar")
+
+    async def _on_voice_listening(self, _ev: Event) -> None:
+        if not self._turn_lock.locked():
+            await self._update_display(DisplayMode.LISTENING, "Te escucho...")
+
     async def _on_utterance_captured(self, _ev: Event) -> None:
         """Feedback inmediato (<150 ms) para confirmar al usuario que AKIS escuchó."""
         async def _notify() -> None:
@@ -243,10 +299,50 @@ class AkisInteractiveCoordinator:
             asyncio.create_task(self.handle_user_text(text, speak=True), name="akis-voice-turn")
 
     async def _on_voice_ignored(self, _ev: Event) -> None:
+        if self.voice is not None and getattr(self.voice, "is_muted", lambda: False)():
+            return
         if not self._turn_lock.locked():
             await self._update_display(DisplayMode.IDLE, "Listo para conversar")
 
+    async def _cancel_active_speech(self) -> None:
+        self._speech_cancelled = True
+        self.orchestrator.clear_pending_feedback()
+        q = self._active_sentence_q
+        if q is not None:
+            drained: List[str] = []
+            while not q.empty():
+                try:
+                    item = q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if item and item != "¿Está bien esta respuesta?":
+                    drained.append(item)
+            if drained:
+                self._interrupted_remainder.extend(drained)
+                self._interrupted_at = time.monotonic()
+            await q.put(None)
+        if self.voice is not None:
+            await self.voice.tts.cancel()
+
+    async def _on_voice_muted(self, ev: Event) -> None:
+        duration_s = float(ev.payload.get("duration_s", 15.0))
+        await self._cancel_active_speech()
+        await self._update_display(DisplayMode.IDLE, f"En silencio ({int(duration_s)}s)...")
+        if self._mute_reset_task is not None and not self._mute_reset_task.done():
+            self._mute_reset_task.cancel()
+
+        async def _restore_after_mute() -> None:
+            try:
+                await asyncio.sleep(duration_s)
+                if self._running and not self._turn_lock.locked():
+                    await self._update_display(DisplayMode.IDLE, "Listo para conversar")
+            except asyncio.CancelledError:
+                pass
+
+        self._mute_reset_task = asyncio.create_task(_restore_after_mute(), name="akis-mute-reset")
+
     async def _on_barge_in(self, _ev: Event) -> None:
+        await self._cancel_active_speech()
         await self._update_display(DisplayMode.LISTENING, "Te escucho...")
 
     async def _on_remote_completed(self, ev: Event) -> None:
@@ -255,11 +351,16 @@ class AkisInteractiveCoordinator:
             return
 
         async def _announce() -> None:
+            self._speech_cancelled = False
             full_msg = f"Odonato responde que {text}"
             sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", full_msg) if s.strip()]
             if not sentences:
                 sentences = [full_msg]
-            for sentence in sentences:
+            for idx, sentence in enumerate(sentences):
+                if self._speech_cancelled:
+                    self._interrupted_remainder = sentences[idx:]
+                    self._interrupted_at = time.monotonic()
+                    break
                 await self._update_display(DisplayMode.SPEAKING, sentence[:42])
                 if self.voice is not None:
                     try:
@@ -267,7 +368,8 @@ class AkisInteractiveCoordinator:
                     except Exception as exc:
                         logger.warning(f"Error hablando respuesta remota: {exc}")
                         break
-            await self._update_display(DisplayMode.IDLE, "")
+            if not self._speech_cancelled:
+                await self._update_display(DisplayMode.IDLE, "")
 
         asyncio.create_task(_announce(), name="akis-remote-announce")
 
@@ -286,7 +388,8 @@ class AkisInteractiveCoordinator:
         pending_count = self.orchestrator.remote_tasks.pending_count()
         effective_sub = subtitle
         if pending_count > 0 and mode in (DisplayMode.IDLE, DisplayMode.THINKING):
-            effective_sub = f"Esperando a Odonato ({pending_count})"
+            label = "pregunta en curso sin responder" if pending_count == 1 else "preguntas en curso sin responder"
+            effective_sub = f"Odonato: {pending_count} {label}"
         await self.display.render(
             DisplayState(
                 mode=mode,
@@ -301,7 +404,8 @@ class AkisInteractiveCoordinator:
     async def _vision_loop(self) -> None:
         while self._running:
             try:
-                await asyncio.sleep(self.vision_interval_s)
+                has_sess = self.sessions.current_session() is not None
+                await asyncio.sleep(10.0 if has_sess else self.vision_interval_s)
                 if self._turn_lock.locked():
                     continue
                 if not self.camera or not self.detector or not self.detector.is_ready:

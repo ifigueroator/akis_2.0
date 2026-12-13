@@ -1,8 +1,8 @@
 """Renderizador UI accesible (alto contraste y tipografía legible) para 480x320."""
 
 from pathlib import Path
-from typing import Dict, Tuple
-from PIL import Image, ImageDraw, ImageFont
+from typing import Dict, Optional, Tuple
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
 from src.interfaces.display import DisplayMode, DisplayState
 
@@ -29,27 +29,42 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _load_background(bg_dir: Path, width: int, height: int) -> Optional[Image.Image]:
+    if not bg_dir.exists():
+        return None
+    for ext in ("*.jpg", "*.jpeg", "*.png"):
+        files = sorted(bg_dir.glob(ext))
+        if files:
+            try:
+                img = Image.open(files[0]).convert("RGB").resize((width, height), Image.Resampling.BILINEAR)
+                return ImageEnhance.Brightness(img).enhance(0.55)
+            except Exception:
+                return None
+    return None
+
+
 class AccessibleUIRenderer:
     """Genera frames RGB888 480x320 de alto contraste para adultos mayores."""
 
-    def __init__(self, width: int = 480, height: int = 320) -> None:
+    def __init__(self, width: int = 480, height: int = 320, background_dir: Path = Path("fondo_pantalla")) -> None:
         self.width = width
         self.height = height
         self._font_lg = _load_font(34)
         self._font_md = _load_font(22)
         self._font_sm = _load_font(16)
+        self._bg_image = _load_background(background_dir, width, height)
 
     def render_rgb888(self, state: DisplayState) -> bytes:
         bg_color, mode_label = _MODE_COLORS.get(state.mode, ((20, 32, 48), state.mode.value.upper()))
-        img = Image.new("RGB", (self.width, self.height), color=bg_color)
+        if self._bg_image is not None and state.mode == DisplayMode.IDLE:
+            img = self._bg_image.copy()
+        else:
+            img = Image.new("RGB", (self.width, self.height), color=bg_color)
         draw = ImageDraw.Draw(img)
 
-        # Barra superior de conectividad (sin datos privados)
+        # Barra superior limpia (sin mensaje 'Odonato: En línea')
         draw.rectangle([(0, 0), (self.width, 46)], fill=(12, 18, 26))
-        net_text = "Odonato: En línea" if state.odonato_online else "Odonato: Local"
-        net_color = (110, 235, 150) if state.odonato_online else (255, 205, 95)
         draw.text((16, 12), state.title[:20], fill=(245, 248, 250), font=self._font_sm)
-        draw.text((290, 12), net_text, fill=net_color, font=self._font_sm)
 
         # Estado principal grande
         draw.text((24, 82), mode_label, fill=(255, 255, 255), font=self._font_lg)
@@ -60,9 +75,9 @@ class AccessibleUIRenderer:
 
         # Marcador visible de preguntas en búsqueda en Odonato
         if state.pending_queries > 0:
-            badge_text = f"En búsqueda: {state.pending_queries}"
-            draw.rectangle([(255, 140), (self.width - 18, 182)], fill=(185, 115, 20), outline=(255, 225, 130), width=2)
-            draw.text((268, 148), badge_text, fill=(255, 255, 255), font=self._font_sm)
+            badge_text = f"En curso sin resp: {state.pending_queries}"
+            draw.rectangle([(235, 140), (self.width - 18, 182)], fill=(185, 115, 20), outline=(255, 225, 130), width=2)
+            draw.text((246, 148), badge_text, fill=(255, 255, 255), font=self._font_sm)
 
         # Subtítulo / recordatorio / alerta legible
         if state.subtitle:

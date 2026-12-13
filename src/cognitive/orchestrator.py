@@ -12,11 +12,12 @@ from .bridge import CognitiveContextBridge
 from .context_builder import ContextBuilder
 from .conversation_memory import ShortTermMemory
 from .fast_path import FastPathResponder
+from .recall import ConversationRecallManager
 from .remote_tasks import RemoteTaskManager
 from .router import QueryRouter, RouteTarget
 
 _CONFIRM_RE = re.compile(
-    r"^\s*(s[ií]|claro|por\s+favor|dale|ok|bueno|cons[uú]ltalo|hazlo|adelante|est[aá]\s+bien|perfecto|correcto|bien)\b",
+    r"^\s*(s[ií]|c|se|claro|por\s+favor|dale|ok|bueno|cons[uú]ltalo|hazlo|adelante|est[aá]\s+bien|perfecto|correcto|bien)\b",
     re.IGNORECASE,
 )
 _DECLINE_RE = re.compile(
@@ -64,6 +65,7 @@ class ConversationOrchestrator:
         short_term: Optional[ShortTermMemory] = None,
         is_odonato_online_fn: Optional[Callable[[], bool]] = None,
         fast_path: Optional[FastPathResponder] = None,
+        recall: Optional[ConversationRecallManager] = None,
     ) -> None:
         self.router = router
         self.local_ai = local_ai
@@ -73,10 +75,14 @@ class ConversationOrchestrator:
         self.short_term = short_term or ShortTermMemory()
         self.is_odonato_online_fn = is_odonato_online_fn or (lambda: True)
         self.fast_path = fast_path or FastPathResponder()
+        self.recall = recall or ConversationRecallManager(cognitive_bridge)
 
         self.last_user_query: Optional[str] = None
         self.awaiting_remote_confirmation: bool = False
         self.awaiting_response_feedback: bool = False
+
+    def clear_pending_feedback(self) -> None:
+        self.awaiting_response_feedback = False
 
     def _build_ai_request(self, prompt_text: str, system_prompt: str, person_id: str) -> AIRequest:
         history = self.short_term.as_messages()
@@ -165,8 +171,13 @@ class ConversationOrchestrator:
             self.short_term.add_assistant(suggestion)
             return TurnResult(immediate_text=suggestion, source="local")
 
+        # 2b. Memoria conversacional local (recuerdos explícitos, consultas pasadas y selección pendiente)
+        recall_reply = await self.recall.handle_if_applicable(clean_text, session)
+        if recall_reply is not None:
+            self.short_term.add_assistant(recall_reply)
+            return TurnResult(immediate_text=recall_reply, source="local")
+
         # 3. Respuesta determinista en 0 ms para hora, fecha, saludos y estado
-        self.last_user_query = clean_text
         fast_reply = self.fast_path.try_respond(
             clean_text,
             user_name=user_name,
@@ -177,6 +188,7 @@ class ConversationOrchestrator:
             return TurnResult(immediate_text=fast_reply, source="local")
 
         # 4. Por defecto: siempre usar los modelos locales en la Radxa (con streaming si hay callback)
+        self.last_user_query = clean_text
         req = self._build_ai_request(clean_text, system_prompt, ctx.person_id)
         if on_sentence is not None:
             buf = ""
@@ -195,10 +207,12 @@ class ConversationOrchestrator:
                 await on_sentence(tail)
             full_text = " ".join(parts).strip()
             self.short_term.add_assistant(full_text)
+            await self.recall.save_turn_summary(session, clean_text, full_text)
             self.awaiting_response_feedback = bool(full_text)
             return TurnResult(immediate_text=full_text, source="local", ask_feedback=bool(full_text))
 
         local_resp = await self.local_ai.generate_with_fallback(req)
         self.short_term.add_assistant(local_resp.text)
+        await self.recall.save_turn_summary(session, clean_text, local_resp.text)
         self.awaiting_response_feedback = bool(local_resp.text)
         return TurnResult(immediate_text=local_resp.text, source="local", ask_feedback=bool(local_resp.text))

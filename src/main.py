@@ -9,7 +9,7 @@ import uvicorn
 
 from config.settings import AkisSettings, get_settings
 from src.ai_local import LocalAIService, LocalOllamaClient, RkllmLocalClient
-from src.audio import AlsaAudioCapture, EnergyVAD, VoiceTurnManager
+from src.audio import AlsaAudioCapture, EnergyVAD, SileroVAD, VoiceTurnManager
 from src.biometrics import BiometricMatcher, FaceApiExtractor, PassiveLivenessEvaluator
 from src.biometrics.session import IdentitySessionManager
 from src.camera import GStreamerCameraService
@@ -208,7 +208,11 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
         fallback_device=cfg.akis_audio_capture_fallback,
         sample_rate=cfg.akis_audio_sample_rate,
     )
-    vad = EnergyVAD(rms_threshold=cfg.akis_vad_rms_threshold)
+    vad = SileroVAD(
+        model_path=cfg.akis_silero_vad_model_path,
+        threshold=cfg.akis_silero_vad_threshold,
+        fallback_vad=EnergyVAD(rms_threshold=cfg.akis_vad_rms_threshold),
+    )
     turns = VoiceTurnManager(
         sample_rate=cfg.akis_audio_sample_rate,
         silence_timeout_s=cfg.akis_vad_silence_timeout_s,

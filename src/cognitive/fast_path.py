@@ -46,7 +46,12 @@ _STATUS_RE = re.compile(
 )
 
 _WHO_AM_I_RE = re.compile(
-    r"^\s*[¡¿]?(?:robot|akis)?[\s,¡¿]*(?:qui[eé]n\s+soy|sabes\s+qui[eé]n\s+soy|me\s+reconoces|c[oó]mo\s+me\s+llamo)[\s?!.]*$",
+    r"\b(qui[eé]n\s+soy|sabes\s+qui[eé]n\s+soy|sabes\s+qu[eé]\s+soy|me\s+reconoces|c[oó]mo\s+me\s+llamo)\b",
+    re.IGNORECASE,
+)
+
+_WHAT_SEE_RE = re.compile(
+    r"\b(qu[eé]\s+ves|a\s+qui[eé]n\s+ves|qu[eé]\s+hay\s+frente\s+a\s+ti|ves\s+algo|me\s+ves)\b",
     re.IGNORECASE,
 )
 
@@ -85,10 +90,22 @@ class FastPathResponder:
             month_name = _MONTHS_ES[now.month]
             return f"Hoy es {day_name} {now.day} de {month_name} de {now.year}."
 
-        if _WHO_AM_I_RE.match(clean):
-            if user_name and user_name not in ("Usuario", "Invitado", "guest"):
-                return f"Eres {user_name}."
-            return "Aún no te tengo identificado en esta sesión."
+        asks_who = bool(_WHO_AM_I_RE.search(clean))
+        asks_see = bool(_WHAT_SEE_RE.search(clean))
+        if asks_who or asks_see:
+            known = bool(user_name and user_name not in ("Usuario", "Invitado", "guest"))
+            if asks_see and asks_who:
+                if known:
+                    return (
+                        f"Eres {user_name}. Te veo frente a la cámara; "
+                        "mi visión local reconoce rostros, aunque no describe otros objetos."
+                    )
+                return "Aún no te tengo identificado frente a la cámara; mírame un momento para reconocerte."
+            if asks_who:
+                return f"Eres {user_name}." if known else "Aún no te tengo identificado en esta sesión."
+            if known:
+                return f"Te veo a ti, {user_name}, frente a la cámara. Mi visión local reconoce rostros."
+            return "No veo a nadie identificado en este momento frente a la cámara."
 
         if _STATUS_RE.match(clean):
             odonato_txt = "conectado a Odonato" if is_odonato_online else "trabajando en modo local sin Odonato"

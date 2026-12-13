@@ -233,3 +233,93 @@ async def test_orchestrator_feedback_yes_and_no_to_odonato() -> None:
     assert "próxima pregunta" in r4.immediate_text
     assert orch.awaiting_response_feedback is False
 
+
+def test_turn_manager_preserves_pre_roll_chunks() -> None:
+    from src.audio.turn_manager import VoiceTurnManager
+
+    tm = VoiceTurnManager(sample_rate=16000, silence_timeout_s=0.06, min_speech_s=0.03, pre_roll_chunks=2)
+    pre1 = b"\x01\x00" * 480
+    pre2 = b"\x02\x00" * 480
+    speech = b"\x03\x00" * 480
+    silence = b"\x00\x00" * 480
+
+    assert tm.feed_chunk(pre1, False).started_listening is False
+    assert tm.feed_chunk(pre2, False).started_listening is False
+    act = tm.feed_chunk(speech, True)
+    assert act.started_listening is True
+
+    tm.feed_chunk(silence, False, chunk_duration_s=0.03)
+    done = tm.feed_chunk(silence, False, chunk_duration_s=0.03)
+    assert done.completed_utterance is not None
+    assert done.completed_utterance.startswith(pre1 + pre2 + speech)
+
+
+def test_voice_pipeline_silence_mode_and_robot_wakeup() -> None:
+    import time
+    from src.audio.capture import AlsaAudioCapture
+    from src.audio.turn_manager import VoiceTurnManager
+    from src.audio.vad import EnergyVAD
+    from src.core.events import BoundedEventBus
+    from src.speech.pipeline import VoicePipelineService
+
+    pipe = VoicePipelineService(
+        capture=AsyncMock(),
+        vad=EnergyVAD(),
+        turns=VoiceTurnManager(),
+        stt=AsyncMock(),
+        tts=AsyncMock(),
+        bus=BoundedEventBus(),
+        wake_word="robot",
+        followup_window_s=20.0,
+    )
+    pipe._muted_until = time.monotonic() + 15.0
+    assert pipe.is_muted() is True
+    assert pipe._matches_wake_word("sí claro") is False
+    assert pipe._matches_wake_word("robot qué hora es") is True
+
+
+@pytest.mark.asyncio
+async def test_last_user_query_not_overwritten_by_fast_path() -> None:
+    from src.interfaces.ai import AIResponse
+
+    local_ai = AsyncMock()
+    local_ai.generate_with_fallback.return_value = AIResponse(
+        text="Aquí tienes cinco ideas.", model="rkllm", source="local", latency_ms=5.0
+    )
+    bridge = AsyncMock()
+    bridge.resolve_context.return_value = AsyncMock(
+        person_id="u1",
+        preferred_tone="warm",
+        verbosity_level=2,
+        bio_summary="",
+        facts=[],
+        negative_guidelines=[],
+        memories=[],
+    )
+    orch = ConversationOrchestrator(
+        router=QueryRouter(),
+        local_ai=local_ai,
+        cognitive_bridge=bridge,
+        remote_tasks=AsyncMock(),
+    )
+    sess = ActiveSession(
+        person_id="u1", display_name="Iván", role="admin", state=IdentityState.KNOWN, expires_at=9999999999.0
+    )
+    await orch.handle_user_turn("5 ideas para cocinar mañana", sess)
+    assert orch.last_user_query == "5 ideas para cocinar mañana"
+    await orch.handle_user_turn("qué hora es", sess)
+    assert orch.last_user_query == "5 ideas para cocinar mañana"
+
+
+def test_silero_vad_falls_back_when_model_missing(tmp_path: Path) -> None:
+    import numpy as np
+    from src.audio.silero_vad import SileroVAD
+    from src.audio.vad import EnergyVAD
+
+    vad = SileroVAD(model_path=tmp_path / "missing.onnx", fallback_vad=EnergyVAD(rms_threshold=400.0))
+    loud = np.full(480, 1200, dtype=np.int16).tobytes()
+    quiet = np.full(480, 10, dtype=np.int16).tobytes()
+    assert vad.is_speech(loud, 16000) is True
+    assert vad.is_speech(quiet, 16000) is False
+    vad.close()
+

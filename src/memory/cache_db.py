@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+import uuid
 import aiosqlite
 
 from src.biometrics.models import (
@@ -478,4 +479,81 @@ class AkisCacheDB:
             }
             for r in rows
         ]
+
+    async def insert_local_memory(
+        self,
+        user_id: str,
+        memory_text: str,
+        *,
+        metadata: Optional[Dict[str, Any]] = None,
+        created_at: Optional[datetime] = None,
+    ) -> str:
+        """Guarda un recuerdo o conversación directamente en SQLite local (disponible offline)."""
+        conn = self._require_conn()
+        mem_id = f"mem-{uuid.uuid4().hex[:12]}"
+        ts = (created_at or _utc_now()).astimezone(timezone.utc).isoformat()
+        await conn.execute(
+            """
+            INSERT INTO robot_memories (id, user_id, memory_text, embedding_1536, metadata, created_at)
+            VALUES (?, ?, ?, NULL, ?, ?)
+            """,
+            (mem_id, user_id, memory_text.strip(), json.dumps(metadata or {}, ensure_ascii=False), ts),
+        )
+        await conn.commit()
+        return mem_id
+
+    async def search_memories_by_range(
+        self,
+        user_id: str,
+        *,
+        start_utc: Optional[datetime] = None,
+        end_utc: Optional[datetime] = None,
+        topic: Optional[str] = None,
+        limit: int = 5,
+        now: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Busca recuerdos o conversaciones locales filtrados por rango de tiempo y tema."""
+        conn = self._require_conn()
+        ref_now = (now or _utc_now()).isoformat()
+        clauses = ["m.user_id = ?", "u.is_active = 1", "u.expires_at > ?"]
+        params: List[Any] = [user_id, ref_now]
+        if start_utc is not None:
+            clauses.append("m.created_at >= ?")
+            params.append(start_utc.astimezone(timezone.utc).isoformat())
+        if end_utc is not None:
+            clauses.append("m.created_at < ?")
+            params.append(end_utc.astimezone(timezone.utc).isoformat())
+
+        fetch_limit = max(limit * 6, 40) if topic else limit
+        params.append(fetch_limit)
+        sql = f"""
+            SELECT m.id, m.user_id, m.memory_text, m.metadata, m.created_at
+            FROM robot_memories m
+            JOIN users u ON u.id = m.user_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY m.created_at DESC
+            LIMIT ?
+        """
+        cur = await conn.execute(sql, tuple(params))
+        rows = await cur.fetchall()
+
+        topic_terms = [t.lower() for t in (topic or "").split() if len(t) >= 3]
+        results: List[Dict[str, Any]] = []
+        for r in rows:
+            meta = json.loads(r["metadata"]) if r["metadata"] else {}
+            haystack = f"{r['memory_text']} {meta.get('topic', '')} {meta.get('summary', '')}".lower()
+            if topic_terms and not any(t in haystack for t in topic_terms):
+                continue
+            results.append(
+                {
+                    "id": r["id"],
+                    "user_id": r["user_id"],
+                    "memory_text": r["memory_text"],
+                    "metadata": meta,
+                    "created_at": r["created_at"],
+                }
+            )
+            if len(results) >= limit:
+                break
+        return results
 
