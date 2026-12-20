@@ -43,7 +43,17 @@ class OdonatoCognitiveClient:
         if self._http is None:
             self._http = httpx.AsyncClient(base_url=self.ollama_url, timeout=self.timeout_s)
         if self.db_dsn and self._pool is None:
-            self._pool = await asyncpg.create_pool(dsn=self.db_dsn, min_size=1, max_size=3, command_timeout=self.timeout_s)
+            try:
+                self._pool = await asyncpg.create_pool(
+                    dsn=self.db_dsn,
+                    min_size=1,
+                    max_size=3,
+                    timeout=4.0,
+                    command_timeout=self.timeout_s,
+                )
+            except Exception as exc:
+                logger.warning(f"Odonato Cognitive DB no disponible al arranque (modo offline): {exc}")
+                self._pool = None
 
     async def stop(self) -> None:
         if self._http is not None:
@@ -87,13 +97,15 @@ class OdonatoCognitiveClient:
 
     async def fetch_profile(self, person_id: str) -> Optional[Dict[str, Any]]:
         if self._pool is None:
+            await self.start()
+        if self._pool is None:
             raise RuntimeError("Pool PostgreSQL de Odonato no inicializado")
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT p.user_id::text AS user_id, p.bio_summary, p.preferred_tone,
                        p.verbosity_level, p.facts, p.negative_guidelines,
-                       p.is_learning_paused, p.updated_at
+                       p.is_learning_paused, p.auto_memory_consent, p.updated_at
                 FROM user_cognitive_profiles p
                 JOIN users u ON u.id = p.user_id
                 WHERE p.user_id = $1::uuid AND u.is_active = TRUE
@@ -111,6 +123,8 @@ class OdonatoCognitiveClient:
         min_similarity: float = 0.35,
     ) -> List[Dict[str, Any]]:
         """Búsqueda semántica pgvector filtrada estrictamente por user_id."""
+        if self._pool is None:
+            await self.start()
         if self._pool is None:
             raise RuntimeError("Pool PostgreSQL de Odonato no inicializado")
         vec_str = "[" + ",".join(str(float(x)) for x in query_embedding_1536) + "]"
@@ -137,6 +151,8 @@ class OdonatoCognitiveClient:
             return [dict(r) for r in rows]
 
     async def fetch_recent_memories(self, person_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        if self._pool is None:
+            await self.start()
         if self._pool is None:
             raise RuntimeError("Pool PostgreSQL de Odonato no inicializado")
         async with self._pool.acquire() as conn:

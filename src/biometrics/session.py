@@ -1,8 +1,9 @@
 """Gestión de sesión de identidad, separación KNOWN/AUTHENTICATED y permisos."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from uuid import uuid4
 
 from src.core.errors import SecurityBoundaryError
 from src.interfaces.biometrics import BiometricDecision, IdentityState
@@ -16,6 +17,7 @@ class ActiveSession:
     role: str
     state: IdentityState
     expires_at: datetime
+    session_id: str = field(default_factory=lambda: uuid4().hex[:12])
 
 
 class IdentitySessionManager:
@@ -33,6 +35,22 @@ class IdentitySessionManager:
         if ref >= self._current.expires_at:
             self._current = None
             return None
+        return self._current
+
+    def refresh_current(self, *, now: Optional[datetime] = None) -> Optional[ActiveSession]:
+        """Renueva el TTL de la sesión vigente durante una conversación activa."""
+        sess = self.current_session(now=now)
+        if sess is None:
+            return None
+        ref = now or datetime.now(timezone.utc)
+        self._current = ActiveSession(
+            person_id=sess.person_id,
+            display_name=sess.display_name,
+            role=sess.role,
+            state=sess.state,
+            expires_at=ref + timedelta(seconds=self.session_ttl_s),
+            session_id=sess.session_id,
+        )
         return self._current
 
     def clear(self) -> None:
@@ -54,12 +72,23 @@ class IdentitySessionManager:
             self._current = None
             return None
 
+        keep_sid = (
+            self._current.session_id
+            if (
+                self._current is not None
+                and self._current.person_id == decision.person_id
+                and self._current.state == decision.state
+                and ref < self._current.expires_at
+            )
+            else uuid4().hex[:12]
+        )
         self._current = ActiveSession(
             person_id=decision.person_id,
             display_name=decision.display_name or "Usuario",
             role=role,
             state=decision.state,
             expires_at=ref + timedelta(seconds=self.session_ttl_s),
+            session_id=keep_sid,
         )
         return self._current
 

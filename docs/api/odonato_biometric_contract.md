@@ -6,6 +6,7 @@
 ## Tablas consumidas
 - `users`: `id`, `display_name`, `role`, `is_active`, `face_embedding (vector(128))`, `updated_at`.
 - `user_face_encodings`: `id`, `user_id`, `face_encoding (vector(128))`, `quality_score`, `source`, `created_at`.
+- `reminders`: `id`, `user_id`, `kind`, `title`, `dosage_note`, `scheduled_hhmm`, `is_active` (solo lectura desde AKIS; gestionados exclusivamente por `admin` en Odonato).
 - `biometric_access_logs`: inserción idempotente (`ON CONFLICT (id) DO NOTHING`) usando `event_id` UUID del Outbox local.
 
 ## Caché local (`data/akis_cache.db`) y operación offline

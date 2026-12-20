@@ -32,6 +32,7 @@ class RemoteTaskRecord:
     response_text: Optional[str] = None
     error: Optional[str] = None
     created_at: float = field(default_factory=time.monotonic)
+    session_id: Optional[str] = None
 
 
 class RemoteOdonatoLLMClient:
@@ -126,24 +127,35 @@ class RemoteTaskManager:
         self._tasks: Dict[str, asyncio.Task[None]] = {}
         self.records: Dict[str, RemoteTaskRecord] = {}
 
-    def pending_records(self, person_id: Optional[str] = None) -> list[RemoteTaskRecord]:
-        """Devuelve las consultas remotas aún en curso (filtradas por usuario si aplica)."""
+    def pending_records(
+        self,
+        person_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> list[RemoteTaskRecord]:
+        """Devuelve las consultas remotas aún en curso (filtradas por usuario/sesión si aplica)."""
         return [
             r
             for r in self.records.values()
-            if r.state == RemoteTaskState.PENDING and (person_id is None or r.person_id == person_id)
+            if r.state == RemoteTaskState.PENDING
+            and (person_id is None or r.person_id == person_id)
+            and (session_id is None or r.session_id == session_id)
         ]
 
     def pending_count(self) -> int:
         return sum(1 for r in self.records.values() if r.state == RemoteTaskState.PENDING)
 
-    async def submit(self, request: AIRequest) -> str:
+    async def submit(self, request: AIRequest, *, session_id: Optional[str] = None) -> str:
         active = sum(1 for t in self._tasks.values() if not t.done())
         if active >= self.max_active_tasks:
             raise DependencyUnavailableError("Demasiadas consultas remotas activas", dependency="remote_task_manager")
 
         task_id = uuid4().hex[:10]
-        rec = RemoteTaskRecord(task_id=task_id, person_id=request.person_id, prompt=request.prompt)
+        rec = RemoteTaskRecord(
+            task_id=task_id,
+            person_id=request.person_id,
+            prompt=request.prompt,
+            session_id=session_id,
+        )
         self.records[task_id] = rec
         self._tasks[task_id] = asyncio.create_task(self._run_task(task_id, request), name=f"akis-remote-{task_id}")
         return task_id
@@ -173,6 +185,7 @@ class RemoteTaskManager:
                     payload={
                         "task_id": task_id,
                         "person_id": request.person_id,
+                        "session_id": rec.session_id,
                         "text": resp.text,
                         "source": "odonato",
                         "model": resp.model,
@@ -192,6 +205,7 @@ class RemoteTaskManager:
                     payload={
                         "task_id": task_id,
                         "person_id": request.person_id,
+                        "session_id": rec.session_id,
                         "error": str(exc),
                     },
                     priority=EventPriority.NORMAL,

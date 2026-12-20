@@ -15,7 +15,9 @@ logger = get_logger("speech.pipeline")
 
 
 _SILENCE_CMD_RE = re.compile(
-    r"\b(detente|guarda\s+silencio|silencio|espera|c[aá]llate|callate|cancela|para|basta|det[eé]n)\b",
+    r"^\s*(?:(?:robot|rod|robo|rode|rolo|rodo|robert|robote|rebote|akis)[\s,.:;-]+)?"
+    r"(?:detente|guarda\s+silencio|silencio|espera|c[aá]llate|callate|cancela|para|basta|det[eé]n)"
+    r"(?:\s+por\s+favor)?[\s!.?,]*$",
     re.IGNORECASE,
 )
 _HALLUCINATION_RE = re.compile(
@@ -51,7 +53,7 @@ class VoicePipelineService:
         self.wake_word = wake_word.strip().lower()
         self.followup_window_s = followup_window_s
         if self.wake_word == "robot":
-            pattern = r"\b(robot|robod|robop|robote|rebote|rob[oó]|roboto|robor|roda|rot|rod|rob)\b"
+            pattern = r"\brobot|\b(robod|robop|robote|rebote|rob[oó]|roboto|robor|roda|rot|rod|rob|rolo|rodo|rode|robert|roo|rue)\b"
         elif self.wake_word:
             pattern = rf"\b{re.escape(self.wake_word)}\b"
         else:
@@ -59,6 +61,8 @@ class VoicePipelineService:
         self._wake_re = re.compile(pattern, re.IGNORECASE) if pattern else None
         self._last_interaction_ts: float = 0.0
         self._muted_until: float = 0.0
+        self._last_spoken_norm: str = ""
+        self._last_spoken_ts: float = 0.0
         self._task: Optional[asyncio.Task[None]] = None
         self._running = False
 
@@ -108,10 +112,15 @@ class VoicePipelineService:
 
     async def speak_response(self, text: str) -> None:
         self.turns.set_speaking()
+        clean_norm = re.sub(r"[^a-záéíóúñ0-9\s]", "", text.lower()).strip()
+        if clean_norm:
+            self._last_spoken_norm = clean_norm
+            self._last_spoken_ts = time.monotonic()
         try:
             await self.tts.speak(text, interruptible=True)
             self._last_interaction_ts = time.monotonic()
-            await asyncio.sleep(0.25)
+            # Breve margen de drenado A2DP para no captar la cola de su propia voz sin perder respuestas inmediatas
+            await asyncio.sleep(0.35)
         finally:
             if self.turns.state.value == "speaking":
                 self.turns.set_idle()
@@ -122,8 +131,8 @@ class VoicePipelineService:
                 break
             is_speech = self.vad.is_speech(chunk, self.sample_rate)
             if self.turns.state == TurnState.SPEAKING and is_speech:
-                # Evitar que el eco del parlante dispare barge-in sobre su propia voz
-                if EnergyVAD.compute_rms(chunk) < 950.0:
+                # Evitar que el eco del parlante Bluetooth dispare barge-in sobre su propia voz
+                if EnergyVAD.compute_rms(chunk) < 2400.0:
                     is_speech = False
             action = self.turns.feed_chunk(chunk, is_speech)
 
@@ -149,6 +158,21 @@ class VoicePipelineService:
                     text = await self.stt.transcribe(action.completed_utterance, self.sample_rate, "es")
                     if text and _HALLUCINATION_RE.match(text):
                         text = ""
+                    if text and self._last_spoken_norm and (time.monotonic() - self._last_spoken_ts) <= 10.0:
+                        heard_norm = re.sub(r"[^a-záéíóúñ0-9\s]", "", text.lower()).strip()
+                        since_spoken = time.monotonic() - self._last_spoken_ts
+                        has_explicit_wake = bool(self._wake_re and self._wake_re.search(text))
+                        if len(heard_norm) >= 8 and heard_norm in self._last_spoken_norm:
+                            logger.info(f"Eco propio descartado: {text}")
+                            text = ""
+                        elif (
+                            since_spoken <= 1.8
+                            and not has_explicit_wake
+                            and len(heard_norm.split()) <= 2
+                            and heard_norm not in {"si", "sí", "no"}
+                        ):
+                            logger.info(f"Eco/ruido residual post-TTS descartado: {text}")
+                            text = ""
                     if text and _SILENCE_CMD_RE.search(text):
                         logger.info(f"Modo silencio 15s activado por voz: {text}")
                         await self.tts.cancel()
@@ -162,16 +186,21 @@ class VoicePipelineService:
                             )
                         )
                     elif text and self._matches_wake_word(text):
-                        logger.info(f"STT activado ('{self.wake_word}'): {text}")
+                        stripped = self._wake_re.sub("", text).strip(" ,.:;!?¿¡-") if self._wake_re else text.strip()
                         self._muted_until = 0.0
                         self._last_interaction_ts = time.monotonic()
-                        await self.bus.publish(
-                            Event(
-                                topic="VOICE_TRANSCRIBED",
-                                payload={"text": text},
-                                priority=EventPriority.HIGH,
+                        if not stripped:
+                            logger.info(f"Wake-word sola detectada ('{text}'); esperando pregunta")
+                            await self.bus.publish(Event(topic="VOICE_LISTENING", priority=EventPriority.HIGH))
+                        else:
+                            logger.info(f"STT activado ('{self.wake_word}'): {text}")
+                            await self.bus.publish(
+                                Event(
+                                    topic="VOICE_TRANSCRIBED",
+                                    payload={"text": text},
+                                    priority=EventPriority.HIGH,
+                                )
                             )
-                        )
                     elif text:
                         logger.info(f"Frase ignorada sin palabra '{self.wake_word}': {text}")
                         await self.bus.publish(

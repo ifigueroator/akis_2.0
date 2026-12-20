@@ -18,8 +18,12 @@ def create_akis_http_app(
     health_eval_fn: Callable[[], Coroutine[Any, Any, Dict[str, Any]]],
     chat_handler_fn: Optional[Callable[[str, bool], Awaitable[Dict[str, Any]]]] = None,
     api_token: str = "",
+    require_token: bool = False,
+    backend_info_fn: Optional[Callable[[], Dict[str, Any]]] = None,
     telemetry: Optional[SystemTelemetryReader] = None,
 ) -> FastAPI:
+    if require_token and not api_token:
+        raise ValueError("AKIS_API_TOKEN es obligatorio cuando la API HTTP escucha fuera de loopback")
     app = FastAPI(title="AKIS 2.0 API", version="2.0.0")
     tel = telemetry or SystemTelemetryReader()
 
@@ -30,7 +34,17 @@ def create_akis_http_app(
 
     @app.get("/health")
     async def health() -> Dict[str, Any]:
-        return await health_eval_fn()
+        health_data = await health_eval_fn()
+        comps = health_data.get("components") or {}
+        minimal_comps = {
+            k: (v.get("state") if isinstance(v, dict) else str(v))
+            for k, v in comps.items()
+        }
+        return {
+            "status": health_data.get("status", "unknown"),
+            "version": "2.0.0",
+            "components": minimal_comps,
+        }
 
     @app.get("/akis/status")
     async def akis_status(x_akis_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
@@ -41,6 +55,7 @@ def create_akis_http_app(
             "version": "2.0.0",
             "robotics_enabled": False,
             "health": health_data,
+            "backends": backend_info_fn() if backend_info_fn is not None else {},
             "telemetry": {
                 "max_temp_c": snap.max_temp_c,
                 "npu_temp_c": snap.npu_temp_c,

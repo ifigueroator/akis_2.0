@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS user_cognitive_profiles (
     facts TEXT NOT NULL DEFAULT '[]',
     negative_guidelines TEXT NOT NULL DEFAULT '[]',
     is_learning_paused INTEGER NOT NULL DEFAULT 0,
+    auto_memory_consent INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -85,6 +86,7 @@ CREATE TABLE IF NOT EXISTS robot_memories (
     embedding_1536 TEXT, -- Separado de los descriptores faciales 128D
     metadata TEXT NOT NULL DEFAULT '{}',
     created_at TEXT,
+    expires_at TEXT,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
@@ -150,8 +152,19 @@ class AkisCacheDB:
         self.conn = await aiosqlite.connect(str(self.db_path))
         self.conn.row_factory = aiosqlite.Row
         await self.conn.executescript(SCHEMA_SQL)
+        await self._ensure_column("robot_memories", "expires_at", "TEXT")
+        await self._ensure_column("user_cognitive_profiles", "auto_memory_consent", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("local_reminders", "delivery_attempts", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("local_reminders", "last_error", "TEXT")
         await self.conn.commit()
         logger.info(f"AkisCacheDB inicializada en {self.db_path}")
+
+    async def _ensure_column(self, table: str, column: str, definition: str) -> None:
+        conn = self._require_conn()
+        cur = await conn.execute(f"PRAGMA table_info({table})")
+        cols = {str(r["name"]) for r in await cur.fetchall()}
+        if column not in cols:
+            await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     async def close(self) -> None:
         if self.conn is not None:
@@ -257,12 +270,14 @@ class AkisCacheDB:
         return len(to_delete)
 
     async def rebuild_from_snapshot(self, payload: Dict[str, Any]) -> None:
-        """Reconstruye íntegramente las tablas biométricas locales desde Odonato."""
+        """Reconstruye tablas biométricas desde Odonato preservando recuerdos y recordatorios vigentes."""
         conn = self._require_conn()
+        users = payload.get("users", [])
+        active_ids = [str(u["id"]) for u in users if u.get("is_active", True)]
         await conn.execute("DELETE FROM user_face_encodings")
-        await conn.execute("DELETE FROM users")
         await conn.commit()
-        await self.upsert_users(payload.get("users", []))
+        await self.upsert_users(users)
+        await self.purge_revoked_and_missing(active_ids)
         await self.upsert_face_encodings(payload.get("user_face_encodings", []))
         await self.set_meta("last_rebuild_at", _utc_now().isoformat())
 
@@ -364,8 +379,8 @@ class AkisCacheDB:
                 """
                 INSERT INTO user_cognitive_profiles (
                     user_id, bio_summary, preferred_tone, verbosity_level,
-                    facts, negative_guidelines, is_learning_paused, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    facts, negative_guidelines, is_learning_paused, auto_memory_consent, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     bio_summary = excluded.bio_summary,
                     preferred_tone = excluded.preferred_tone,
@@ -373,6 +388,7 @@ class AkisCacheDB:
                     facts = excluded.facts,
                     negative_guidelines = excluded.negative_guidelines,
                     is_learning_paused = excluded.is_learning_paused,
+                    auto_memory_consent = excluded.auto_memory_consent,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -383,6 +399,7 @@ class AkisCacheDB:
                     facts_json,
                     neg_json,
                     1 if p.get("is_learning_paused") else 0,
+                    1 if p.get("auto_memory_consent") else 0,
                     str(p["updated_at"]) if p.get("updated_at") else None,
                 ),
             )
@@ -427,7 +444,7 @@ class AkisCacheDB:
         cur = await conn.execute(
             """
             SELECT p.user_id, p.bio_summary, p.preferred_tone, p.verbosity_level,
-                   p.facts, p.negative_guidelines, p.is_learning_paused
+                   p.facts, p.negative_guidelines, p.is_learning_paused, p.auto_memory_consent
             FROM user_cognitive_profiles p
             JOIN users u ON u.id = p.user_id
             WHERE p.user_id = ? AND u.is_active = 1 AND u.expires_at > ?
@@ -445,6 +462,7 @@ class AkisCacheDB:
             "facts": json.loads(row["facts"]),
             "negative_guidelines": json.loads(row["negative_guidelines"]),
             "is_learning_paused": bool(row["is_learning_paused"]),
+            "auto_memory_consent": bool(row["auto_memory_consent"]),
         }
 
     async def list_user_memories(
@@ -462,10 +480,11 @@ class AkisCacheDB:
             FROM robot_memories m
             JOIN users u ON u.id = m.user_id
             WHERE m.user_id = ? AND u.is_active = 1 AND u.expires_at > ?
+              AND (m.expires_at IS NULL OR m.expires_at > ?)
             ORDER BY m.created_at DESC
             LIMIT ?
             """,
-            (user_id, ref_now, limit),
+            (user_id, ref_now, ref_now, limit),
         )
         rows = await cur.fetchall()
         return [
@@ -487,20 +506,71 @@ class AkisCacheDB:
         *,
         metadata: Optional[Dict[str, Any]] = None,
         created_at: Optional[datetime] = None,
+        memory_id: Optional[str] = None,
+        expires_at: Optional[datetime] = None,
     ) -> str:
         """Guarda un recuerdo o conversación directamente en SQLite local (disponible offline)."""
         conn = self._require_conn()
-        mem_id = f"mem-{uuid.uuid4().hex[:12]}"
+        mem_id = memory_id or f"mem-{uuid.uuid4().hex[:12]}"
         ts = (created_at or _utc_now()).astimezone(timezone.utc).isoformat()
+        exp = expires_at.astimezone(timezone.utc).isoformat() if expires_at else None
         await conn.execute(
             """
-            INSERT INTO robot_memories (id, user_id, memory_text, embedding_1536, metadata, created_at)
-            VALUES (?, ?, ?, NULL, ?, ?)
+            INSERT OR IGNORE INTO robot_memories (id, user_id, memory_text, embedding_1536, metadata, created_at, expires_at)
+            VALUES (?, ?, ?, NULL, ?, ?, ?)
             """,
-            (mem_id, user_id, memory_text.strip(), json.dumps(metadata or {}, ensure_ascii=False), ts),
+            (mem_id, user_id, memory_text.strip(), json.dumps(metadata or {}, ensure_ascii=False), ts, exp),
         )
         await conn.commit()
         return mem_id
+
+    async def record_local_memory_with_outbox(
+        self,
+        *,
+        memory_id: str,
+        user_id: str,
+        memory_text: str,
+        metadata: Dict[str, Any],
+        created_at: datetime,
+        expires_at: datetime,
+    ) -> str:
+        """Guarda recuerdo local y su evento Outbox en una sola transacción atómica e idempotente."""
+        conn = self._require_conn()
+        ts_iso = created_at.astimezone(timezone.utc).isoformat()
+        exp_iso = expires_at.astimezone(timezone.utc).isoformat()
+        clean = memory_text.strip()
+        outbox_payload = {
+            "id": memory_id,
+            "user_id": user_id,
+            "memory_text": clean,
+            "metadata": metadata,
+            "created_at": ts_iso,
+            "expires_at": exp_iso,
+        }
+        await conn.execute(
+            """
+            INSERT OR IGNORE INTO robot_memories (id, user_id, memory_text, embedding_1536, metadata, created_at, expires_at)
+            VALUES (?, ?, ?, NULL, ?, ?, ?)
+            """,
+            (memory_id, user_id, clean, json.dumps(metadata, ensure_ascii=False), ts_iso, exp_iso),
+        )
+        await conn.execute(
+            """
+            INSERT OR IGNORE INTO outbox_events (
+                event_id, event_type, person_id, payload, status, retry_count, created_at
+            ) VALUES (?, 'robot_memory', ?, ?, 'pending', 0, ?)
+            """,
+            (memory_id, user_id, json.dumps(outbox_payload, ensure_ascii=False), ts_iso),
+        )
+        await conn.commit()
+        return memory_id
+
+    async def purge_expired_memories(self, *, now: Optional[datetime] = None) -> int:
+        conn = self._require_conn()
+        ref_now = (now or _utc_now()).astimezone(timezone.utc).isoformat()
+        cur = await conn.execute("DELETE FROM robot_memories WHERE expires_at IS NOT NULL AND expires_at <= ?", (ref_now,))
+        await conn.commit()
+        return cur.rowcount
 
     async def search_memories_by_range(
         self,
@@ -515,8 +585,13 @@ class AkisCacheDB:
         """Busca recuerdos o conversaciones locales filtrados por rango de tiempo y tema."""
         conn = self._require_conn()
         ref_now = (now or _utc_now()).isoformat()
-        clauses = ["m.user_id = ?", "u.is_active = 1", "u.expires_at > ?"]
-        params: List[Any] = [user_id, ref_now]
+        clauses = [
+            "m.user_id = ?",
+            "u.is_active = 1",
+            "u.expires_at > ?",
+            "(m.expires_at IS NULL OR m.expires_at > ?)",
+        ]
+        params: List[Any] = [user_id, ref_now, ref_now]
         if start_utc is not None:
             clauses.append("m.created_at >= ?")
             params.append(start_utc.astimezone(timezone.utc).isoformat())

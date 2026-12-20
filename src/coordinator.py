@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from src.biometrics import BiometricMatcher, FaceApiExtractor, PassiveLivenessEvaluator
-from src.biometrics.session import IdentitySessionManager
+from src.biometrics.session import ActiveSession, IdentitySessionManager
 from src.camera import GStreamerCameraService
 from src.cognitive import ConversationOrchestrator
 from src.core.events import BoundedEventBus, Event
@@ -29,6 +29,12 @@ _PENDING_QUERY_RE = re.compile(
 )
 _RESUME_RE = re.compile(
     r"^\s*(?:robot[\s,]*)?(?:contin[uú]a|sigue(?:\s+con\s+eso)?|retoma(?:\s+eso)?|termina\s+de\s+decir)[\s!.]*$",
+    re.IGNORECASE,
+)
+_REMINDER_READ_RE = re.compile(
+    r"\b(?:(?:qu[eé]|cu[aá]les?|algun[oa]?|alg[uú]n)\s+(?:son\s+(?:mis\s+)?)?recordatorios?"
+    r"|(?:tuve|ten[ií]a|tengo|tendr[eé]|hay)\s+(?:o\s+(?:tuve|ten[ií]a|tengo|tendr[eé])\s+)?(?:alg[uú]n|algunos|mis)?\s*recordatorios?"
+    r"|lee\s+(?:el\s+|los\s+)?recordatorios?)\b",
     re.IGNORECASE,
 )
 
@@ -94,6 +100,11 @@ class AkisInteractiveCoordinator:
         self._speech_cancelled = False
         self._interrupted_remainder: List[str] = []
         self._interrupted_at: float = 0.0
+        self._interrupted_owner: Optional[tuple[Optional[str], Optional[str]]] = None
+        self._bt_mac = "41:42:A9:69:89:2C"
+        self._bt_name = "EC713"
+        self._bt_connected = False
+        self._bt_last_check = 0.0
 
         self.bus.subscribe("VOICE_LISTENING", self._on_voice_listening)
         self.bus.subscribe("VOICE_UTTERANCE_CAPTURED", self._on_utterance_captured)
@@ -137,6 +148,7 @@ class AkisInteractiveCoordinator:
         if self.camera is not None:
             self._vision_task = asyncio.create_task(self._vision_loop(), name="akis-vision-loop")
         self._reminder_task = asyncio.create_task(self._reminder_loop(), name="akis-reminder-loop")
+        await self._refresh_bt_status(force=True)
         await self._update_display(DisplayMode.IDLE, "Listo para conversar")
         logger.info("AkisInteractiveCoordinator activo")
 
@@ -158,15 +170,54 @@ class AkisInteractiveCoordinator:
         if self.detector is not None:
             self.detector.close()
 
-    async def handle_user_text(self, text: str, *, speak: bool = True) -> Dict[str, Any]:
+    async def _speak_sentences(self, text: str) -> None:
+        """Reproduce una respuesta frase por frase respetando interrupciones (barge-in)."""
+        if self.voice is None or not text.strip():
+            return
+        self._speech_cancelled = False
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()] or [text]
+        for sentence in sentences:
+            if self._speech_cancelled:
+                break
+            await self._update_display(DisplayMode.SPEAKING, sentence[:42])
+            try:
+                await self.voice.speak_response(sentence)
+            except Exception as exc:
+                logger.warning(f"Error en TTS al responder: {exc}")
+                break
+
+    @staticmethod
+    def _session_owner(sess: Optional[ActiveSession]) -> Optional[tuple[Optional[str], Optional[str]]]:
+        if sess is None or not sess.person_id:
+            return None
+        return (sess.person_id, getattr(sess, "session_id", None))
+
+    async def handle_user_text(
+        self,
+        text: str,
+        *,
+        speak: bool = True,
+        use_live_camera_session: bool = True,
+        session_override: Optional[ActiveSession] = None,
+    ) -> Dict[str, Any]:
         """Procesa un turno de usuario (desde voz o HTTP /akis/chat) y opcionalmente lo habla."""
+        t0 = time.perf_counter()
         async with self._turn_lock:
-            sess = self.sessions.current_session()
-            if sess and sess.person_id:
+            sess = self.sessions.refresh_current() if use_live_camera_session else session_override
+            owner = self._session_owner(sess)
+            if self._interrupted_owner != owner:
+                self._interrupted_remainder.clear()
+                self._interrupted_owner = owner
+            if sess and sess.person_id and sess.state != IdentityState.UNKNOWN:
                 self.routines.record_activity(sess.person_id)
 
             await self._update_display(DisplayMode.THINKING, text[:42])
-            if _RESUME_RE.match(text) and self._interrupted_remainder and (time.monotonic() - self._interrupted_at) <= 120.0:
+            if (
+                _RESUME_RE.match(text)
+                and self._interrupted_remainder
+                and self._interrupted_owner == owner
+                and (time.monotonic() - self._interrupted_at) <= 120.0
+            ):
                 rem = list(self._interrupted_remainder)
                 self._interrupted_remainder.clear()
                 reply = " ".join(rem)
@@ -179,16 +230,45 @@ class AkisInteractiveCoordinator:
                             await self.voice.speak_response(s)
                         except Exception:
                             break
-            elif _PENDING_QUERY_RE.search(text):
-                reply = self._format_pending_questions(sess.person_id if sess else "guest")
+            elif _REMINDER_READ_RE.search(text):
+                if sess is None or not sess.person_id or sess.state not in (IdentityState.KNOWN, IdentityState.AUTHENTICATED):
+                    reply = "Para leer tus recordatorios personales necesito reconocerte primero frente a la cámara."
+                else:
+                    sched = await self.reminders.list_user_schedule(sess.person_id)
+                    low_q = text.lower()
+                    asks_past = any(w in low_q for w in ("tuve", "tenía", "tenia", "pasado", "pasados", "antes"))
+                    asks_future = any(w in low_q for w in ("tengo", "tendré", "tendre", "próximo", "proximos", "hoy"))
+
+                    def _fmt_items(items_list: list) -> str:
+                        return "; ".join(
+                            f"{d.title}" + (f" ({d.dosage_note})" if d.dosage_note else "") + f" a las {d.scheduled_hhmm}"
+                            for d in items_list
+                        )
+
+                    sections: List[str] = []
+                    active_now = sched["due"] + sched["upcoming"]
+                    if (asks_future or not asks_past) and active_now:
+                        sections.append(f"Pendientes o próximos: {_fmt_items(active_now)}")
+                    if (asks_past or not asks_future or "tuve" in low_q or "tenía" in low_q or "tenia" in low_q) and sched["past"]:
+                        sections.append(f"Ya pasados o avisados hoy: {_fmt_items(sched['past'])}")
+
+                    if sections:
+                        reply = ". ".join(sections) + "."
+                    else:
+                        reply = "No tienes recordatorios registrados para hoy."
                 source = "local"
                 task_id = None
                 if speak and self.voice is not None:
-                    await self._update_display(DisplayMode.SPEAKING, reply[:42])
-                    try:
-                        await self.voice.speak_response(reply)
-                    except Exception as exc:
-                        logger.warning(f"Error en TTS al responder: {exc}")
+                    await self._speak_sentences(reply)
+            elif _PENDING_QUERY_RE.search(text):
+                if sess is not None and sess.person_id:
+                    reply = self._format_pending_questions(sess.person_id, getattr(sess, "session_id", None))
+                else:
+                    reply = self._format_pending_questions("guest", None)
+                source = "local"
+                task_id = None
+                if speak and self.voice is not None:
+                    await self._speak_sentences(reply)
             elif speak and self.voice is not None:
                 sentence_q: asyncio.Queue[Optional[str]] = asyncio.Queue()
                 self._active_sentence_q = sentence_q
@@ -200,6 +280,7 @@ class AkisInteractiveCoordinator:
                     if self._speech_cancelled:
                         self._interrupted_remainder.append(sentence)
                         self._interrupted_at = time.monotonic()
+                        self._interrupted_owner = owner
                         return
                     streamed_any = True
                     await sentence_q.put(sentence)
@@ -213,6 +294,7 @@ class AkisInteractiveCoordinator:
                             if item != "¿Está bien esta respuesta?":
                                 self._interrupted_remainder.append(item)
                                 self._interrupted_at = time.monotonic()
+                                self._interrupted_owner = owner
                             continue
                         await self._update_display(DisplayMode.SPEAKING, item[:42])
                         try:
@@ -250,6 +332,10 @@ class AkisInteractiveCoordinator:
             else:
                 await self._update_display(DisplayMode.IDLE, "")
 
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            logger.info(
+                f"Turno completado source={source} task_id={task_id or '-'} latency_ms={elapsed_ms:.1f} user={sess.display_name if sess else 'Invitado'}"
+            )
             return {
                 "reply": reply,
                 "source": source,
@@ -257,8 +343,8 @@ class AkisInteractiveCoordinator:
                 "user": sess.display_name if sess else "Invitado",
             }
 
-    def _format_pending_questions(self, person_id: str) -> str:
-        pending = self.orchestrator.remote_tasks.pending_records(person_id=person_id)
+    def _format_pending_questions(self, person_id: str, session_id: Optional[str] = None) -> str:
+        pending = self.orchestrator.remote_tasks.pending_records(person_id=person_id, session_id=session_id)
         if not pending:
             return "No tienes preguntas pendientes en búsqueda en este momento."
         items = "; ".join(f"{idx}. {r.prompt}" for idx, r in enumerate(pending, start=1))
@@ -345,21 +431,42 @@ class AkisInteractiveCoordinator:
         await self._cancel_active_speech()
         await self._update_display(DisplayMode.LISTENING, "Te escucho...")
 
+    async def _is_remote_recipient_authorized(self, payload: Dict[str, Any]) -> bool:
+        target_person = payload.get("person_id")
+        target_sid = payload.get("session_id")
+        sess = self.sessions.current_session()
+        if not target_person or target_person == "guest":
+            return sess is None or sess.person_id in (None, "guest")
+        if sess is None or sess.person_id != target_person:
+            return False
+        if target_sid and getattr(sess, "session_id", None) != target_sid:
+            return False
+        role = await self.cache.get_user_role(sess.person_id)
+        return role is not None
+
     async def _on_remote_completed(self, ev: Event) -> None:
         text = str(ev.payload.get("text", "")).strip()
         if not text:
             return
+        if not await self._is_remote_recipient_authorized(ev.payload):
+            logger.warning("Respuesta remota de Odonato descartada: la sesión destinataria cambió o caducó")
+            return
+
+        owner = self._session_owner(self.sessions.current_session())
 
         async def _announce() -> None:
+            if not await self._is_remote_recipient_authorized(ev.payload):
+                return
             self._speech_cancelled = False
             full_msg = f"Odonato responde que {text}"
             sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", full_msg) if s.strip()]
             if not sentences:
                 sentences = [full_msg]
             for idx, sentence in enumerate(sentences):
-                if self._speech_cancelled:
+                if self._speech_cancelled or not await self._is_remote_recipient_authorized(ev.payload):
                     self._interrupted_remainder = sentences[idx:]
                     self._interrupted_at = time.monotonic()
+                    self._interrupted_owner = owner
                     break
                 await self._update_display(DisplayMode.SPEAKING, sentence[:42])
                 if self.voice is not None:
@@ -373,7 +480,9 @@ class AkisInteractiveCoordinator:
 
         asyncio.create_task(_announce(), name="akis-remote-announce")
 
-    async def _on_remote_failed(self, _ev: Event) -> None:
+    async def _on_remote_failed(self, ev: Event) -> None:
+        if not await self._is_remote_recipient_authorized(ev.payload):
+            return
         msg = "No pude completar la consulta con Odonato por falta de conexión."
         await self._update_display(DisplayMode.OFFLINE, msg[:42])
         if self.voice is not None:
@@ -383,9 +492,37 @@ class AkisInteractiveCoordinator:
                 pass
         await self._update_display(DisplayMode.IDLE, "")
 
+    async def _refresh_bt_status(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._bt_last_check) < 15.0:
+            return
+        self._bt_last_check = now
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "bluetoothctl",
+                "info",
+                self._bt_mac,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            txt = stdout.decode("utf-8", errors="ignore")
+            self._bt_connected = "Connected: yes" in txt
+        except Exception:
+            self._bt_connected = False
+
     async def _update_display(self, mode: DisplayMode, subtitle: str) -> None:
+        await self._refresh_bt_status()
         sess = self.sessions.current_session()
-        pending_count = self.orchestrator.remote_tasks.pending_count()
+        if sess and sess.person_id:
+            pending_count = len(
+                self.orchestrator.remote_tasks.pending_records(
+                    person_id=sess.person_id,
+                    session_id=getattr(sess, "session_id", None),
+                )
+            )
+        else:
+            pending_count = len(self.orchestrator.remote_tasks.pending_records(person_id="guest"))
         effective_sub = subtitle
         if pending_count > 0 and mode in (DisplayMode.IDLE, DisplayMode.THINKING):
             label = "pregunta en curso sin responder" if pending_count == 1 else "preguntas en curso sin responder"
@@ -398,6 +535,8 @@ class AkisInteractiveCoordinator:
                 user_label=sess.display_name if sess else None,
                 odonato_online=self.sync_svc.is_online,
                 pending_queries=pending_count,
+                bt_speaker_connected=self._bt_connected,
+                bt_speaker_name=self._bt_name,
             )
         )
 
@@ -417,7 +556,7 @@ class AkisInteractiveCoordinator:
                 if frame is None or not frame.npu_data:
                     continue
 
-                dets = self.detector.detect(frame.npu_data, frame.width, frame.height)
+                dets = await asyncio.to_thread(self.detector.detect, frame.npu_data, frame.width, frame.height)
                 if not dets:
                     continue
 
@@ -437,6 +576,8 @@ class AkisInteractiveCoordinator:
                     continue
 
                 gallery = await self.cache.load_active_gallery()
+                # Nota: identify() (1:N) produce KNOWN para saludo/personalización básica;
+                # acciones privadas exigen AUTHENTICATED (verificación 1:1 vía matcher.verify()).
                 decision = self.matcher.identify(emb, gallery, quality_ok=True, liveness_verified=True)
                 if decision.state == IdentityState.KNOWN:
                     sess = await self.sessions.apply_decision(decision)
@@ -450,19 +591,41 @@ class AkisInteractiveCoordinator:
             except Exception as exc:
                 logger.debug(f"Ciclo visión: {exc}")
 
+    async def process_due_reminders_once(self) -> int:
+        """Evalúa recordatorios vencidos (incluso sin sesión activa) y marca entrega solo si se emitió."""
+        due = await self.reminders.list_due_reminders(user_id=None)
+        delivered = 0
+        for item in due:
+            sess = self.sessions.current_session()
+            is_owner_recognized = (
+                sess is not None
+                and sess.person_id == item.user_id
+                and sess.state in (IdentityState.KNOWN, IdentityState.AUTHENTICATED)
+                and (await self.cache.get_user_role(sess.person_id)) is not None
+            )
+            if is_owner_recognized:
+                msg = f"Recordatorio: {item.title}"
+                if item.dosage_note:
+                    msg = f"{msg}. {item.dosage_note}"
+            else:
+                msg = "Tienes un recordatorio programado."
+
+            try:
+                await self._update_display(DisplayMode.ALERT, msg[:42])
+                if self.voice is not None:
+                    await self.voice.speak_response(msg)
+                await self.reminders.mark_delivered(item.reminder_id)
+                delivered += 1
+            except Exception as exc:
+                attempts = await self.reminders.mark_delivery_failed(item.reminder_id, str(exc))
+                logger.warning(f"Fallo emitiendo recordatorio {item.reminder_id} (intento {attempts}): {exc}")
+        return delivered
+
     async def _reminder_loop(self) -> None:
         while self._running:
             try:
                 await asyncio.sleep(30.0)
-                sess = self.sessions.current_session()
-                if not sess or not sess.person_id:
-                    continue
-                due = await self.reminders.check_due_reminders(sess.person_id)
-                for item in due:
-                    msg = f"Recordatorio: {item.title}"
-                    await self._update_display(DisplayMode.ALERT, msg)
-                    if self.voice is not None:
-                        await self.voice.speak_response(msg)
+                await self.process_due_reminders_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

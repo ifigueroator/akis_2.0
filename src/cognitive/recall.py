@@ -6,6 +6,8 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.biometrics.session import ActiveSession
+from src.core.errors import SecurityBoundaryError
+from src.interfaces.biometrics import IdentityState
 
 from .bridge import CognitiveContextBridge
 
@@ -108,11 +110,19 @@ class ConversationRecallManager:
         self.pending_options: List[Dict[str, Any]] = []
         self.pending_expires_at: float = 0.0
         self.awaiting_broaden_search: bool = False
+        self._pending_owner: Optional[Tuple[Optional[str], Optional[str]]] = None
+
+    @staticmethod
+    def _owner_key(session: Optional[ActiveSession]) -> Optional[Tuple[Optional[str], Optional[str]]]:
+        if session is None or not session.person_id:
+            return None
+        return (session.person_id, getattr(session, "session_id", None))
 
     def clear_pending(self) -> None:
         self.pending_options = []
         self.pending_expires_at = 0.0
         self.awaiting_broaden_search = False
+        self._pending_owner = None
 
     async def save_turn_summary(
         self,
@@ -131,12 +141,12 @@ class ConversationRecallManager:
                 session,
                 memory_text,
                 source="akis_conversation",
-                consent_granted=True,
+                auto_save=True,
                 metadata={
                     "kind": "conversation",
                     "topic": topic,
-                    "user_query": user_query.strip(),
                     "summary": summary,
+                    "session_id": getattr(session, "session_id", None),
                 },
                 created_at=self._now_fn(),
             )
@@ -184,10 +194,12 @@ class ConversationRecallManager:
         label: str,
         *,
         can_broaden: bool,
+        owner: Optional[Tuple[Optional[str], Optional[str]]] = None,
     ) -> str:
         if not items:
             if can_broaden:
                 self.awaiting_broaden_search = True
+                self._pending_owner = owner
                 return f"No tengo conversaciones guardadas de {label}. ¿Quieres que busque en los últimos días?"
             self.clear_pending()
             return "No encontré conversaciones anteriores guardadas para esa consulta."
@@ -199,6 +211,7 @@ class ConversationRecallManager:
         self.pending_options = items[:5]
         self.pending_expires_at = time.monotonic() + self.selection_ttl_s
         self.awaiting_broaden_search = False
+        self._pending_owner = owner
 
         parts = []
         for idx, item in enumerate(self.pending_options):
@@ -218,6 +231,14 @@ class ConversationRecallManager:
         if not clean:
             return None
 
+        owner = self._owner_key(session)
+        if self._pending_owner is not None and (
+            owner != self._pending_owner
+            or session is None
+            or session.state != IdentityState.AUTHENTICATED
+        ):
+            self.clear_pending()
+
         # 1. Ampliar búsqueda si antes no hubo resultados en un día específico
         if self.awaiting_broaden_search:
             self.awaiting_broaden_search = False
@@ -229,9 +250,11 @@ class ConversationRecallManager:
                     end_utc=now + timedelta(minutes=1),
                     limit=5,
                 )
-                return await self._present_results(items, "los últimos días", can_broaden=False)
+                return await self._present_results(items, "los últimos días", can_broaden=False, owner=owner)
             if _CANCEL_RE.match(clean):
+                self.clear_pending()
                 return "De acuerdo."
+            self.clear_pending()
 
         # 2. Selección pendiente con timeout
         if self.pending_options:
@@ -282,16 +305,27 @@ class ConversationRecallManager:
                     fact,
                     source="akis_explicit_remember",
                     consent_granted=True,
-                    metadata={"kind": "fact", "topic": _compact_topic(fact), "summary": fact},
+                    auto_save=False,
+                    metadata={
+                        "kind": "fact",
+                        "topic": _compact_topic(fact),
+                        "summary": fact,
+                        "session_id": getattr(session, "session_id", None),
+                    },
                 )
                 return f"Anotado, lo recordaré: {fact}."
+            except SecurityBoundaryError as exc:
+                msg = str(exc).lower()
+                if "pausado" in msg:
+                    return "Tu aprendizaje cognitivo está pausado, así que no guardaré ese recuerdo."
+                return "Para guardar recuerdos personales necesito verificar tu identidad primero."
             except Exception:
-                return "Para guardar recuerdos personales necesito reconocerte primero."
+                return "No pude guardar ese recuerdo en este momento."
 
         # 4. Consulta sobre conversaciones pasadas
         if _RECALL_RE.search(clean):
-            if session is None or not session.person_id:
-                return "Para revisar tus conversaciones anteriores necesito reconocerte primero frente a la cámara."
+            if session is None or not session.person_id or session.state != IdentityState.AUTHENTICATED:
+                return "Para revisar tus conversaciones anteriores necesito verificar tu identidad primero."
             start_dt, end_dt, label = self._parse_date_range(clean)
             topic = self._parse_topic(clean)
             items = await self.bridge.search_past_conversations(
@@ -310,6 +344,6 @@ class ConversationRecallManager:
                     limit=5,
                 )
             can_broaden = label in ("ayer", "anteayer", "hoy")
-            return await self._present_results(items, label, can_broaden=can_broaden)
+            return await self._present_results(items, label, can_broaden=can_broaden, owner=owner)
 
         return None

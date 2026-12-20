@@ -22,6 +22,8 @@ class DisplayState:
     user_label: Optional[str] = None
     odonato_online: bool = False
     pending_queries: int = 0
+    bt_speaker_connected: bool = False
+    bt_speaker_name: str = ""
 
 
 class IDisplayService(Protocol):

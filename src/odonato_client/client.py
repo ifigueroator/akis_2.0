@@ -1,6 +1,8 @@
 """Cliente seguro hacia Odonato (API HTTP + PostgreSQL sin modificar esquema)."""
 
-from typing import Any, Dict, List, Optional, Sequence
+import json
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
+import uuid
 import asyncpg
 import httpx
 
@@ -19,12 +21,14 @@ class OdonatoBiometricClient:
         timeout_s: float = 10.0,
         client_ip: str = "192.168.1.42",
         device_type: str = "radxa_rock_4d",
+        embed_fn: Optional[Callable[[str], Awaitable[Sequence[float]]]] = None,
     ) -> None:
         self.api_url = api_url.rstrip("/")
         self.db_dsn = db_dsn
         self.timeout_s = timeout_s
         self.client_ip = client_ip
         self.device_type = device_type
+        self.embed_fn = embed_fn
         self._http: Optional[httpx.AsyncClient] = None
         self._pool: Optional[asyncpg.Pool] = None
 
@@ -32,12 +36,17 @@ class OdonatoBiometricClient:
         if self._http is None:
             self._http = httpx.AsyncClient(base_url=self.api_url, timeout=self.timeout_s)
         if self.db_dsn and self._pool is None:
-            self._pool = await asyncpg.create_pool(
-                dsn=self.db_dsn,
-                min_size=1,
-                max_size=3,
-                command_timeout=self.timeout_s,
-            )
+            try:
+                self._pool = await asyncpg.create_pool(
+                    dsn=self.db_dsn,
+                    min_size=1,
+                    max_size=3,
+                    timeout=4.0,
+                    command_timeout=self.timeout_s,
+                )
+            except Exception as exc:
+                logger.warning(f"Odonato PostgreSQL no disponible al arranque (modo offline): {exc}")
+                self._pool = None
 
     async def stop(self) -> None:
         if self._http is not None:
@@ -74,6 +83,8 @@ class OdonatoBiometricClient:
     async def fetch_biometric_snapshot(self) -> Dict[str, List[Dict[str, Any]]]:
         """Lee users y user_face_encodings desde odonato_db (solo lectura)."""
         if self._pool is None:
+            await self.start()
+        if self._pool is None:
             raise RuntimeError("Pool PostgreSQL de Odonato no inicializado")
 
         async with self._pool.acquire() as conn:
@@ -96,22 +107,86 @@ class OdonatoBiometricClient:
                 ORDER BY ufe.created_at ASC
                 """
             )
+            try:
+                rem_rows = await conn.fetch(
+                    """
+                    SELECT r.id::text AS reminder_id, r.user_id::text AS user_id,
+                           r.kind, r.title, r.dosage_note, r.scheduled_hhmm, r.is_active
+                    FROM reminders r
+                    JOIN users u ON u.id = r.user_id
+                    WHERE r.is_active = TRUE AND u.is_active = TRUE
+                    ORDER BY r.scheduled_hhmm ASC
+                    """
+                )
+            except Exception:
+                rem_rows = []
 
         return {
             "users": [dict(r) for r in user_rows],
             "user_face_encodings": [dict(r) for r in enc_rows],
+            "reminders": [dict(r) for r in rem_rows],
         }
 
-    async def send_outbox_event(self, event: Dict[str, Any]) -> None:
-        """Entrega idempotente de eventos hacia odonato_db (sin alterar tablas)."""
+    @staticmethod
+    def _stable_uuid(raw_id: str) -> str:
+        try:
+            return str(uuid.UUID(str(raw_id)))
+        except ValueError:
+            return str(uuid.uuid5(uuid.NAMESPACE_URL, f"akis:{raw_id}"))
+
+    async def send_outbox_event(self, event: Dict[str, Any]) -> bool:
+        """Entrega idempotente de eventos hacia odonato_db (retorna False si el contrato no lo soporta)."""
+        if self._pool is None:
+            await self.start()
         if self._pool is None:
             raise RuntimeError("Pool PostgreSQL de Odonato no inicializado")
 
         ev_type = event["event_type"]
-        if ev_type != "biometric_access_log":
-            return
-
         payload = event["payload"]
+
+        if ev_type == "robot_memory":
+            if self.embed_fn is None:
+                logger.info("Evento Outbox 'robot_memory' retenido: contrato Odonato sin escritura remota habilitada")
+                return False
+            user_id = str(payload.get("user_id") or event.get("person_id") or "")
+            memory_text = str(payload.get("memory_text") or "").strip()
+            if not user_id or not memory_text:
+                return False
+            vec = await self.embed_fn(memory_text)
+            vec_str = "[" + ",".join(str(float(x)) for x in vec) + "]"
+            mem_uuid = self._stable_uuid(str(payload.get("id") or event["event_id"]))
+            meta_json = json.dumps(payload.get("metadata") or {}, ensure_ascii=False)
+            async with self._pool.acquire() as conn:
+                paused = await conn.fetchval(
+                    """
+                    SELECT COALESCE(p.is_learning_paused, FALSE)
+                    FROM users u
+                    LEFT JOIN user_cognitive_profiles p ON p.user_id = u.id
+                    WHERE u.id = $1::uuid AND u.is_active = TRUE
+                    """,
+                    user_id,
+                )
+                if paused is None or paused is True:
+                    logger.info(f"Evento 'robot_memory' omitido en Odonato (usuario inactivo o pausado): {user_id}")
+                    return False
+                await conn.execute(
+                    """
+                    INSERT INTO robot_memories (id, user_id, memory_text, embedding, metadata)
+                    VALUES ($1::uuid, $2::uuid, $3, $4::vector, $5::jsonb)
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    mem_uuid,
+                    user_id,
+                    memory_text,
+                    vec_str,
+                    meta_json,
+                )
+            return True
+
+        if ev_type != "biometric_access_log":
+            logger.info(f"Evento Outbox '{ev_type}' retenido: contrato Odonato sin escritura remota habilitada")
+            return False
+
         async with self._pool.acquire() as conn:
             await conn.execute(
                 """
@@ -128,4 +203,5 @@ class OdonatoBiometricClient:
                 payload.get("device_type", self.device_type),
                 bool(payload.get("liveness_verified") is True),
             )
+        return True
 

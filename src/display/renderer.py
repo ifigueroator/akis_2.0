@@ -62,9 +62,16 @@ class AccessibleUIRenderer:
             img = Image.new("RGB", (self.width, self.height), color=bg_color)
         draw = ImageDraw.Draw(img)
 
-        # Barra superior limpia (sin mensaje 'Odonato: En línea')
+        # Barra superior limpia (título + estado de parlante Bluetooth si aplica)
         draw.rectangle([(0, 0), (self.width, 46)], fill=(12, 18, 26))
         draw.text((16, 12), state.title[:20], fill=(245, 248, 250), font=self._font_sm)
+        if state.bt_speaker_connected:
+            bt_label = f"BT: {state.bt_speaker_name[:12]}" if state.bt_speaker_name else "BT: Conectado"
+            draw.ellipse([(278, 15), (290, 27)], fill=(95, 235, 155))
+            draw.text((298, 12), bt_label, fill=(110, 235, 160), font=self._font_sm)
+        elif state.bt_speaker_name:
+            draw.ellipse([(278, 15), (290, 27)], fill=(235, 120, 95))
+            draw.text((298, 12), "BT: Desconectado", fill=(255, 175, 95), font=self._font_sm)
 
         # Estado principal grande
         draw.text((24, 82), mode_label, fill=(255, 255, 255), font=self._font_lg)

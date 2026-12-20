@@ -265,7 +265,38 @@ class PiperTTS:
             )
             self._aplay_proc = aplay
             try:
-                _, stderr = await asyncio.wait_for(aplay.communicate(input=raw_audio), timeout=play_timeout)
+                stdin_pipe = getattr(aplay, "stdin", None)
+                stderr_pipe = getattr(aplay, "stderr", None)
+                if stdin_pipe is not None:
+                    try:
+                        stdin_pipe.write(raw_audio)
+                        await stdin_pipe.drain()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    finally:
+                        try:
+                            stdin_pipe.close()
+                        except Exception:
+                            pass
+                    _, stderr_bytes = await asyncio.wait_for(
+                        asyncio.gather(
+                            aplay.wait(),
+                            stderr_pipe.read() if stderr_pipe is not None else asyncio.sleep(0, result=b""),
+                        ),
+                        timeout=play_timeout,
+                    )
+                    stderr = stderr_bytes if isinstance(stderr_bytes, bytes) else b""
+                else:
+                    _, stderr = await asyncio.wait_for(aplay.communicate(input=raw_audio), timeout=play_timeout)
+            except (BrokenPipeError, ConnectionResetError):
+                if aplay.returncode is None:
+                    aplay.kill()
+                try:
+                    await aplay.wait()
+                except Exception:
+                    pass
+                self._aplay_proc = None
+                return
             except BaseException:
                 if aplay.returncode is None:
                     aplay.kill()

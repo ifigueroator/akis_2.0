@@ -74,7 +74,7 @@ class AkisSettings(BaseSettings):
     akis_audio_playback_fallback: str = "plughw:CARD=rockchipes8388,DEV=0"
     akis_audio_sample_rate: int = Field(default=16000, ge=8000, le=48000)
     akis_vad_rms_threshold: float = Field(default=450.0, ge=50.0, le=10000.0)
-    akis_vad_silence_timeout_s: float = Field(default=1.4, ge=0.2, le=5.0)
+    akis_vad_silence_timeout_s: float = Field(default=2.5, ge=0.2, le=5.0)
     akis_silero_vad_model_path: Path = Path("models/silero_vad.onnx")
     akis_silero_vad_threshold: float = Field(default=0.45, ge=0.1, le=0.95)
     akis_stt_binary: str = "/usr/local/bin/whisper-cli"

@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import signal
 from typing import Optional
 
@@ -11,7 +12,8 @@ from config.settings import AkisSettings, get_settings
 from src.ai_local import LocalAIService, LocalOllamaClient, RkllmLocalClient
 from src.audio import AlsaAudioCapture, EnergyVAD, SileroVAD, VoiceTurnManager
 from src.biometrics import BiometricMatcher, FaceApiExtractor, PassiveLivenessEvaluator
-from src.biometrics.session import IdentitySessionManager
+from src.biometrics.session import ActiveSession, IdentitySessionManager
+from src.interfaces.biometrics import IdentityState
 from src.camera import GStreamerCameraService
 from src.cognitive import (
     CognitiveContextBridge,
@@ -115,15 +117,6 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
     await cache.initialize()
     outbox = LocalOutboxQueue(cache, max_retries=cfg.akis_outbox_max_retries)
 
-    odonato_bio = OdonatoBiometricClient(
-        api_url=cfg.odonato_api_url,
-        db_dsn=cfg.odonato_db_dsn.get_secret_value(),
-        timeout_s=cfg.akis_remote_timeout_s,
-    )
-    await odonato_bio.start()
-    sync_svc = BiometricSyncService(remote=odonato_bio, cache=cache, outbox=outbox)
-    rt.health.register("biometric_sync", sync_svc.health_check)
-
     odonato_cog = OdonatoCognitiveClient(
         ollama_url=cfg.odonato_ollama_url,
         embedding_model=cfg.akis_semantic_embedding_model,
@@ -132,6 +125,17 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
         timeout_s=cfg.akis_remote_timeout_s,
     )
     await odonato_cog.start()
+
+    reminders_svc = ReminderService(cache=cache)
+    odonato_bio = OdonatoBiometricClient(
+        api_url=cfg.odonato_api_url,
+        db_dsn=cfg.odonato_db_dsn.get_secret_value(),
+        timeout_s=cfg.akis_remote_timeout_s,
+        embed_fn=odonato_cog.embed_text,
+    )
+    await odonato_bio.start()
+    sync_svc = BiometricSyncService(remote=odonato_bio, cache=cache, outbox=outbox, reminders=reminders_svc)
+    rt.health.register("biometric_sync", sync_svc.health_check)
 
     camera = GStreamerCameraService(
         primary_device=cfg.akis_camera_device,
@@ -246,6 +250,7 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
         followup_window_s=cfg.akis_wake_followup_s,
     )
 
+    detector = RetinaFaceRKNNDetector(model_path=cfg.akis_retinaface_model_path)
     coordinator = AkisInteractiveCoordinator(
         bus=rt.bus,
         orchestrator=orchestrator,
@@ -254,10 +259,10 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
         cache=cache,
         sync_svc=sync_svc,
         routines=RoutineManager(),
-        reminders=ReminderService(cache=cache),
+        reminders=reminders_svc,
         voice=voice,
         camera=camera,
-        detector=RetinaFaceRKNNDetector(model_path=cfg.akis_retinaface_model_path),
+        detector=detector,
         face_extractor=FaceApiExtractor(
             models_dir=cfg.akis_face_api_models_dir,
             modules_dir=cfg.akis_face_api_modules_dir,
@@ -270,10 +275,51 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
         ),
     )
 
+    def _backend_diagnostics() -> dict[str, dict[str, str]]:
+        llm_dev = local_llm.active_device()
+        llm_reason = (
+            "rkllm_active"
+            if llm_dev == "npu"
+            else ("rkllm_disabled_in_config" if not cfg.akis_rkllm_enabled else "rkllm_unavailable_or_missing_model")
+        )
+        stt_is_rknn = isinstance(stt, HybridWhisperRknnSTT) and stt.python_binary is not None and stt._has_model_files()
+        stt_reason = "whisper_rknn_npu" if stt_is_rknn else "missing_rknnlite_onnxruntime_or_model_dir"
+        vad_is_silero = (not vad._disabled) and (vad.python_binary is not None) and vad.model_path.exists()
+        vad_reason = "silero_onnx_active" if vad_is_silero else "missing_onnxruntime_or_silero_model"
+        return {
+            "local_ai": {"backend": llm_dev, "reason": llm_reason},
+            "stt": {"backend": "npu+onnx" if stt_is_rknn else "cpu", "reason": stt_reason},
+            "vision": {
+                "backend": "npu" if detector.is_ready else "disabled",
+                "reason": "retinaface_rknn_npu" if detector.is_ready else "rknnlite_or_model_unavailable",
+            },
+            "vad": {"backend": "cpu_onnx" if vad_is_silero else "cpu_energy", "reason": vad_reason},
+            "tts": {"backend": "cpu_onnx", "reason": "piper_tts"},
+            "robotics": {"backend": "null", "reason": "deferred_to_phase_12"},
+        }
+
+    async def _http_chat_handler(text: str, speak: bool) -> dict:
+        http_guest = ActiveSession(
+            person_id="http-guest",
+            display_name="Invitado HTTP",
+            role="guest",
+            state=IdentityState.UNKNOWN,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+        )
+        return await coordinator.handle_user_text(
+            text,
+            speak=speak,
+            use_live_camera_session=False,
+            session_override=http_guest,
+        )
+
+    is_non_loopback = cfg.akis_http_host not in ("127.0.0.1", "::1", "localhost")
     app = create_akis_http_app(
         health_eval_fn=rt.health.evaluate_all,
-        chat_handler_fn=lambda text, speak: coordinator.handle_user_text(text, speak=speak),
+        chat_handler_fn=_http_chat_handler,
         api_token=cfg.akis_api_token.get_secret_value(),
+        require_token=is_non_loopback,
+        backend_info_fn=_backend_diagnostics,
     )
     uv_config = uvicorn.Config(app, host=cfg.akis_http_host, port=cfg.akis_http_port, log_level="warning")
     server = uvicorn.Server(uv_config)

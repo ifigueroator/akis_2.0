@@ -152,7 +152,7 @@ class RkllmLocalClient:
         lib_path: str | Path = Path("/home/radxa/robot/models/rkllm/librkllmrt.so"),
         fallback_client: Optional[ILocalAIClient] = None,
         max_context_len: int = 1024,
-        max_new_tokens: int = 160,
+        max_new_tokens: int = 64,
     ) -> None:
         self.model_path = Path(model_path)
         self.lib_path = Path(lib_path)

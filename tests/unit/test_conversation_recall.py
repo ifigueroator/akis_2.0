@@ -24,6 +24,12 @@ async def _setup_db(tmp_path: Path) -> tuple[AkisCacheDB, CognitiveContextBridge
             {"id": "u2", "display_name": "María", "role": "elder", "is_active": True},
         ]
     )
+    await cache.upsert_cognitive_profiles(
+        [
+            {"user_id": "u1", "auto_memory_consent": True, "is_learning_paused": False},
+            {"user_id": "u2", "auto_memory_consent": True, "is_learning_paused": False},
+        ]
+    )
     outbox = LocalOutboxQueue(cache)
     bridge = CognitiveContextBridge(cache=cache, outbox=outbox)
     return cache, bridge
@@ -35,8 +41,8 @@ async def test_recall_yesterday_list_and_ordinal_or_topic_selection(tmp_path: Pa
     try:
         now = datetime(2026, 12, 12, 17, 0, tzinfo=timezone.utc)
         yesterday = now - timedelta(days=1)
-        sess_u1 = ActiveSession(person_id="u1", display_name="Iván", role="admin", state=IdentityState.KNOWN, expires_at=9999999999.0)
-        sess_u2 = ActiveSession(person_id="u2", display_name="María", role="elder", state=IdentityState.KNOWN, expires_at=9999999999.0)
+        sess_u1 = ActiveSession(person_id="u1", display_name="Iván", role="admin", state=IdentityState.AUTHENTICATED, expires_at=9999999999.0)
+        sess_u2 = ActiveSession(person_id="u2", display_name="María", role="elder", state=IdentityState.AUTHENTICATED, expires_at=9999999999.0)
 
         await bridge.record_memory(
             sess_u1,
@@ -93,7 +99,7 @@ async def test_recall_no_results_broaden_and_cancel_and_auto_save(tmp_path: Path
     cache, bridge = await _setup_db(tmp_path)
     try:
         now = datetime(2026, 12, 12, 17, 0, tzinfo=timezone.utc)
-        sess = ActiveSession(person_id="u1", display_name="Iván", role="admin", state=IdentityState.KNOWN, expires_at=9999999999.0)
+        sess = ActiveSession(person_id="u1", display_name="Iván", role="admin", state=IdentityState.AUTHENTICATED, expires_at=9999999999.0)
 
         local_ai = AsyncMock()
         local_ai.generate_with_fallback.return_value = AIResponse(

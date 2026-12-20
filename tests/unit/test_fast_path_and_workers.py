@@ -323,3 +323,35 @@ def test_silero_vad_falls_back_when_model_missing(tmp_path: Path) -> None:
     assert vad.is_speech(quiet, 16000) is False
     vad.close()
 
+
+@pytest.mark.asyncio
+async def test_odonato_clients_start_safely_when_db_offline() -> None:
+    from src.cognitive.odonato_memory import OdonatoCognitiveClient
+    from src.odonato_client.client import OdonatoBiometricClient
+
+    bio = OdonatoBiometricClient(api_url="http://127.0.0.1:1", db_dsn="postgresql://user:pass@127.0.0.1:1/db", timeout_s=1.0)
+    cog = OdonatoCognitiveClient(db_dsn="postgresql://user:pass@127.0.0.1:1/db", timeout_s=1.0)
+    await bio.start()
+    await cog.start()
+    assert bio._pool is None
+    assert cog._pool is None
+    await bio.stop()
+    await cog.stop()
+
+
+def test_date_variants_and_context_builder_include_real_datetime() -> None:
+    from src.cognitive.context_builder import ContextBuilder
+    from src.interfaces.odonato import CognitiveContext
+
+    fixed = datetime(2026, 12, 13, 21, 18)
+    fp = FastPathResponder(now_fn=lambda: fixed)
+    assert fp.try_respond("¿Qué día estamos hoy?") == "Hoy es domingo 13 de diciembre de 2026."
+    assert fp.try_respond("¿Qué día es mañana?") == "Mañana es lunes 14 de diciembre de 2026."
+    assert fp.try_respond("¿Qué día fue ayer?") == "Ayer fue sábado 12 de diciembre de 2026."
+    assert fp.try_respond("Dime la fecha") == "Hoy es domingo 13 de diciembre de 2026."
+    assert "domingo 13 de diciembre de 2026" in (fp.try_respond("¿Qué día y hora es?") or "")
+
+    cb = ContextBuilder(now_fn=lambda: fixed)
+    prompt = cb.build_system_prompt(CognitiveContext(person_id="guest"))
+    assert "domingo 13 de diciembre de 2026, 21:18" in prompt
+

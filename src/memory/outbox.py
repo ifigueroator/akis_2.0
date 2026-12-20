@@ -88,13 +88,37 @@ class LocalOutboxQueue:
         )
         await conn.commit()
 
-    async def flush(self, sender: Callable[[Dict[str, Any]], Awaitable[None]], limit: int = 50) -> int:
-        """Envía eventos pendientes de forma idempotente; retorna cantidad sincronizada."""
+    async def cancel_pending_for_person(self, person_id: str, event_type: str = "robot_memory") -> int:
+        conn = self.cache._require_conn()
+        cur = await conn.execute(
+            """
+            UPDATE outbox_events
+            SET status = 'cancelled_consent', last_error = 'consent_or_learning_paused'
+            WHERE person_id = ? AND event_type = ? AND status IN ('pending', 'pending_remote_contract')
+            """,
+            (person_id, event_type),
+        )
+        await conn.commit()
+        return cur.rowcount
+
+    async def mark_pending_remote_contract(self, event_id: str, detail: str = "unsupported_remote_contract") -> None:
+        conn = self.cache._require_conn()
+        await conn.execute(
+            "UPDATE outbox_events SET status = 'pending_remote_contract', last_error = ? WHERE event_id = ?",
+            (detail[:300], event_id),
+        )
+        await conn.commit()
+
+    async def flush(self, sender: Callable[[Dict[str, Any]], Awaitable[Any]], limit: int = 50) -> int:
+        """Envía eventos pendientes de forma idempotente; marca synced solo con confirmación."""
         pending = await self.list_pending(limit=limit)
         synced = 0
         for ev in pending:
             try:
-                await sender(ev)
+                res = await sender(ev)
+                if res is False:
+                    await self.mark_pending_remote_contract(ev["event_id"])
+                    continue
                 await self.mark_synced(ev["event_id"])
                 synced += 1
             except Exception as exc:

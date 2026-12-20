@@ -30,7 +30,7 @@ class VoiceTurnManager:
         min_speech_s: float = 0.25,
         max_utterance_s: float = 12.0,
         barge_in_frames: int = 3,
-        pre_roll_chunks: int = 12,
+        pre_roll_chunks: int = 20,
     ) -> None:
         self.sample_rate = sample_rate
         self.silence_timeout_s = silence_timeout_s
@@ -57,6 +57,7 @@ class VoiceTurnManager:
     def set_idle(self) -> None:
         self.state = TurnState.IDLE
         self._buffer.clear()
+        self._pre_roll.clear()
         self._silence_elapsed_s = 0.0
         self._speaking_speech_streak = 0
 

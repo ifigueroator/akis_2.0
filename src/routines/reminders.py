@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 from src.core.errors import SecurityBoundaryError
 from src.memory.cache_db import AkisCacheDB
@@ -26,9 +26,15 @@ class ReminderService:
     son estrictamente informativos según el plan previamente autorizado.
     """
 
-    def __init__(self, cache: AkisCacheDB, grace_minutes: int = 15) -> None:
+    def __init__(
+        self,
+        cache: AkisCacheDB,
+        grace_minutes: int = 15,
+        max_delivery_attempts: int = 3,
+    ) -> None:
         self.cache = cache
         self.grace_minutes = grace_minutes
+        self.max_delivery_attempts = max(1, int(max_delivery_attempts))
 
     async def sync_reminders(self, items: Sequence[ReminderItem]) -> int:
         conn = self.cache._require_conn()
@@ -65,25 +71,38 @@ class ReminderService:
             "AKIS no puede modificar dosis ni tratamientos médicos; consulte a un profesional o cuidador."
         )
 
-    async def check_due_reminders(self, user_id: str, *, now: Optional[datetime] = None) -> List[ReminderItem]:
+    async def list_due_reminders(
+        self,
+        user_id: Optional[str] = None,
+        *,
+        now: Optional[datetime] = None,
+    ) -> List[ReminderItem]:
+        """Lista recordatorios vencidos y pendientes de entrega sin marcarlos aún como entregados."""
         conn = self.cache._require_conn()
         ref = now or datetime.now()
         today_str = ref.strftime("%Y-%m-%d")
         now_mins = ref.hour * 60 + ref.minute
 
-        cur = await conn.execute(
-            """
-            SELECT id, user_id, kind, title, dosage_note, scheduled_hhmm, last_triggered_date
-            FROM local_reminders
-            WHERE user_id = ? AND is_active = 1
-            """,
-            (user_id,),
-        )
+        params: list[object] = []
+        sql = """
+            SELECT r.id, r.user_id, r.kind, r.title, r.dosage_note, r.scheduled_hhmm,
+                   r.last_triggered_date, COALESCE(r.delivery_attempts, 0) AS delivery_attempts
+            FROM local_reminders r
+            JOIN users u ON u.id = r.user_id
+            WHERE r.is_active = 1 AND u.is_active = 1
+        """
+        if user_id is not None:
+            sql += " AND r.user_id = ?"
+            params.append(user_id)
+
+        cur = await conn.execute(sql, tuple(params))
         rows = await cur.fetchall()
         due: List[ReminderItem] = []
 
         for r in rows:
             if r["last_triggered_date"] == today_str:
+                continue
+            if int(r["delivery_attempts"] or 0) >= self.max_delivery_attempts:
                 continue
             hh, mm = map(int, str(r["scheduled_hhmm"]).split(":"))
             sched_mins = hh * 60 + mm
@@ -99,12 +118,92 @@ class ReminderService:
                         scheduled_hhmm=r["scheduled_hhmm"],
                     )
                 )
-                await conn.execute(
-                    "UPDATE local_reminders SET last_triggered_date = ? WHERE id = ?",
-                    (today_str, r["id"]),
-                )
+        return due
 
-        if due:
-            await conn.commit()
+    async def list_user_schedule(
+        self,
+        user_id: str,
+        *,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, List[ReminderItem]]:
+        """Devuelve todos los recordatorios activos del usuario separados en pasados, en curso y próximos."""
+        conn = self.cache._require_conn()
+        ref = now or datetime.now()
+        today_str = ref.strftime("%Y-%m-%d")
+        now_mins = ref.hour * 60 + ref.minute
+
+        cur = await conn.execute(
+            """
+            SELECT r.id, r.user_id, r.kind, r.title, r.dosage_note, r.scheduled_hhmm, r.last_triggered_date
+            FROM local_reminders r
+            JOIN users u ON u.id = r.user_id
+            WHERE r.user_id = ? AND r.is_active = 1 AND u.is_active = 1
+            ORDER BY r.scheduled_hhmm ASC
+            """,
+            (user_id,),
+        )
+        rows = await cur.fetchall()
+        schedule: Dict[str, List[ReminderItem]] = {"past": [], "due": [], "upcoming": []}
+
+        for r in rows:
+            item = ReminderItem(
+                reminder_id=r["id"],
+                user_id=r["user_id"],
+                kind=r["kind"],
+                title=r["title"],
+                dosage_note=r["dosage_note"],
+                scheduled_hhmm=r["scheduled_hhmm"],
+            )
+            hh, mm = map(int, str(r["scheduled_hhmm"]).split(":"))
+            sched_mins = hh * 60 + mm
+            diff = now_mins - sched_mins
+            if r["last_triggered_date"] == today_str or diff > self.grace_minutes:
+                schedule["past"].append(item)
+            elif diff < 0:
+                schedule["upcoming"].append(item)
+            else:
+                schedule["due"].append(item)
+        return schedule
+
+    async def mark_delivered(self, reminder_id: str, *, now: Optional[datetime] = None) -> None:
+        """Marca el recordatorio como entregado únicamente tras confirmar emisión en voz o pantalla."""
+        conn = self.cache._require_conn()
+        ref = now or datetime.now()
+        today_str = ref.strftime("%Y-%m-%d")
+        await conn.execute(
+            """
+            UPDATE local_reminders
+            SET last_triggered_date = ?, delivery_attempts = 0, last_error = NULL
+            WHERE id = ?
+            """,
+            (today_str, reminder_id),
+        )
+        await conn.commit()
+
+    async def mark_delivery_failed(self, reminder_id: str, error: str) -> int:
+        """Registra un fallo de entrega y devuelve el total acumulado de intentos."""
+        conn = self.cache._require_conn()
+        await conn.execute(
+            """
+            UPDATE local_reminders
+            SET delivery_attempts = COALESCE(delivery_attempts, 0) + 1,
+                last_error = ?
+            WHERE id = ?
+            """,
+            (error[:200], reminder_id),
+        )
+        await conn.commit()
+        cur = await conn.execute(
+            "SELECT COALESCE(delivery_attempts, 0) FROM local_reminders WHERE id = ?",
+            (reminder_id,),
+        )
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+    async def check_due_reminders(self, user_id: str, *, now: Optional[datetime] = None) -> List[ReminderItem]:
+        """Compatibilidad: lista vencidos para user_id y los marca entregados."""
+        due = await self.list_due_reminders(user_id=user_id, now=now)
+        for item in due:
+            await self.mark_delivered(item.reminder_id, now=now)
         return due
 
