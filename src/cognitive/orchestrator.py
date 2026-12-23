@@ -24,7 +24,10 @@ _DECLINE_RE = re.compile(
     r"^\s*(no|no\s+gracias|est[aá]\s+mal|mal|incorrecto|no\s+est[aá]\s+bien|deja|olv[ií]dalo)\b",
     re.IGNORECASE,
 )
-_LEADING_WAKE_RE = re.compile(r"^\s*(?:robot\w*|robod|robop|robote|rebote|akis)[\s,.:;-]*", re.IGNORECASE)
+_LEADING_WAKE_RE = re.compile(
+    r"^\s*(?:robot\w*|robod|robop|robote|rebote|roboto|robor|rod|robo|rode|rolo|rodo|robert|roo|rue|cropot|akis)[\s,.:;-]*",
+    re.IGNORECASE,
+)
 _STANDALONE_Q_RE = re.compile(
     r"^\s*[¿¡]?(?:cu[aá]nt[oa]s?|quanto|qu[eé]\s+es|qui[eé]n\s+es|d[oó]nde\s+(?:est[aá]|queda)|cu[aá]l\s+es|traduce|explica|define)\b",
     re.IGNORECASE,
@@ -172,11 +175,14 @@ class ConversationOrchestrator:
         person_id: str,
         state: _SessionTurnState,
     ) -> AIRequest:
-        history = state.short_term.as_messages()
-        recent = history[-4:-1]
-        is_short_followup = len(prompt_text.split()) <= 6 and not _STANDALONE_Q_RE.match(prompt_text)
-        if recent and is_short_followup:
-            ctx_lines = "\n".join(f"- {m['content']}" for m in recent)
+        history = state.short_term.as_messages()[:-1]
+        noise = {"si", "sí", "no", "ok", "gracias", "perfecto, quedo atento a tu próxima pregunta."}
+        substantive = [
+            m for m in history
+            if len(m["content"].split()) > 2 and m["content"].strip().lower() not in noise
+        ][-3:]
+        if substantive and not _STANDALONE_Q_RE.match(prompt_text):
+            ctx_lines = "\n".join(f"- {m['content'][:160]}" for m in substantive)
             enriched = f"Contexto reciente:\n{ctx_lines}\n\nPregunta actual: {prompt_text}"
         else:
             enriched = prompt_text

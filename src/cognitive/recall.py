@@ -14,7 +14,7 @@ from .bridge import CognitiveContextBridge
 _ORDINAL_WORDS = ("uno", "dos", "tres", "cuatro", "cinco")
 
 _REMEMBER_RE = re.compile(
-    r"^\s*(?:recuerda(?:\s+que)?|anota(?:\s+que)?|guarda(?:\s+que)?)\s+(.+)$",
+    r"^\s*(?:recuerd[ae](?:\s+que)?|anot[ae](?:\s+que)?|guard[ae](?:\s+que)?)\s+(.+)$",
     re.IGNORECASE,
 )
 

@@ -25,6 +25,7 @@ from src.cognitive import (
 )
 from src.core import (
     BoundedEventBus,
+    Event,
     ComponentHealth,
     HealthRegistry,
     HealthState,
@@ -34,7 +35,7 @@ from src.core import (
 )
 from src.core.http_api import create_akis_http_app
 from src.coordinator import AkisInteractiveCoordinator
-from src.display import DisplayService, ILI9488SpiBackend, NullDisplayBackend
+from src.display import DisplayService, ILI9488SpiBackend, NullDisplayBackend, NullTouchBackend, TouchPoint, TouchService, XPT2046SpiBackend
 from src.interfaces import NullRoboticsController
 from src.memory import AkisCacheDB, LocalOutboxQueue
 from src.odonato_client import BiometricSyncService, OdonatoBiometricClient
@@ -162,6 +163,35 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
     display = DisplayService(backend=spi_backend if cfg.akis_env == "production" else NullDisplayBackend())
     rt.supervisor.register(display)
     rt.health.register("display", display.health_check)
+
+    touch_backend = (
+        XPT2046SpiBackend(
+            spi_bus=cfg.akis_touch_spi_bus,
+            spi_device=cfg.akis_touch_spi_device,
+            spi_speed_hz=cfg.akis_touch_spi_speed_hz,
+            gpio_chip=cfg.akis_touch_gpio_chip,
+            irq_pin=cfg.akis_touch_irq_pin,
+            width=cfg.akis_display_width,
+            height=cfg.akis_display_height,
+            swap_xy=cfg.akis_touch_swap_xy,
+            invert_x=cfg.akis_touch_invert_x,
+            invert_y=cfg.akis_touch_invert_y,
+        )
+        if (cfg.akis_env == "production" and cfg.akis_touch_enabled)
+        else NullTouchBackend()
+    )
+
+    async def _publish_touch_tap(pt: TouchPoint) -> None:
+        await rt.bus.publish(
+            Event(
+                topic="TOUCH_TAP",
+                payload={"x": pt.x, "y": pt.y, "raw_x": pt.raw_x, "raw_y": pt.raw_y}
+            )
+        )
+
+    touch = TouchService(backend=touch_backend, on_tap=_publish_touch_tap)
+    rt.supervisor.register(touch)
+    rt.health.register("touch", touch.health_check)
 
     local_ollama = LocalOllamaClient(
         base_url=cfg.akis_local_ollama_url,

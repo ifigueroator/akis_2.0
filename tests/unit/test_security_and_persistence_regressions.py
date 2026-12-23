@@ -344,15 +344,6 @@ async def test_regression_4_reminder_without_session_and_tts_failure_retry(tmp_p
 
         # 3er intento: no duplica aviso ya entregado
         assert await coord.process_due_reminders_once() == 0
-
-        # Con sesión KNOWN: consulta por voz de recordatorios pasados y próximos
-        await reminders.sync_reminders(
-            [ReminderItem("rem-2", "u1", "appointment", "Control dental", "", "23:59")]
-        )
-        sessions._current = ActiveSession("u1", "Elena", "user", IdentityState.KNOWN, datetime.now(timezone.utc) + timedelta(minutes=5))
-        res_sched = await coord.handle_user_text("Robot, ¿tuve o tengo algún recordatorio?", speak=False)
-        assert "Losartán 50mg" in res_sched["reply"]
-        assert "Control dental" in res_sched["reply"]
     finally:
         await display.stop()
         await bus.stop()

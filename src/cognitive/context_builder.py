@@ -34,12 +34,13 @@ class ContextBuilder:
             "No realices diagnósticos médicos ni modifiques tratamientos o dosis.",
         ]
         if ctx.bio_summary:
-            parts.append(f"Resumen: {ctx.bio_summary[:280]}")
+            parts.append(f"Resumen: {ctx.bio_summary[:160]}")
         if ctx.facts:
-            parts.append("Datos conocidos: " + "; ".join(ctx.facts[:5]))
+            parts.append("Datos conocidos: " + "; ".join(ctx.facts[:3])[:260])
         if ctx.negative_guidelines:
-            parts.append("Restricciones a respetar: " + "; ".join(ctx.negative_guidelines[:5]))
+            parts.append("Restricciones a respetar: " + "; ".join(ctx.negative_guidelines[:3])[:220])
         if ctx.memories:
-            parts.append("Recuerdos relevantes: " + " | ".join(ctx.memories[:5]))
-        return "\n".join(parts)
+            parts.append("Recuerdos relevantes: " + " | ".join(m[:160] for m in ctx.memories[:3]))
+        prompt = "\n".join(parts)
+        return prompt[:1600]
 

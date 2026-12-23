@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
-from src.interfaces.display import DisplayMode, DisplayState
+from src.interfaces.display import TOUCH_BUTTONS, DisplayMode, DisplayState
 
 _MODE_COLORS: Dict[DisplayMode, Tuple[Tuple[int, int, int], str]] = {
     DisplayMode.IDLE: ((20, 32, 48), "EN ESPERA"),
@@ -54,6 +54,22 @@ class AccessibleUIRenderer:
         self._font_sm = _load_font(16)
         self._bg_image = _load_background(background_dir, width, height)
 
+    def _draw_centered_text(
+        self,
+        draw: ImageDraw.ImageDraw,
+        box: Tuple[int, int, int, int],
+        text: str,
+        font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+        fill: Tuple[int, int, int],
+    ) -> None:
+        x1, y1, x2, y2 = box
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        tx = x1 + max(0, (x2 - x1 - tw) // 2) - bbox[0]
+        ty = y1 + max(0, (y2 - y1 - th) // 2) - bbox[1]
+        draw.text((tx, ty), text, fill=fill, font=font)
+
     def render_rgb888(self, state: DisplayState) -> bytes:
         bg_color, mode_label = _MODE_COLORS.get(state.mode, ((20, 32, 48), state.mode.value.upper()))
         if self._bg_image is not None and state.mode == DisplayMode.IDLE:
@@ -74,22 +90,41 @@ class AccessibleUIRenderer:
             draw.text((298, 12), "BT: Desconectado", fill=(255, 175, 95), font=self._font_sm)
 
         # Estado principal grande
-        draw.text((24, 82), mode_label, fill=(255, 255, 255), font=self._font_lg)
+        draw.text((20, 56), mode_label, fill=(255, 255, 255), font=self._font_lg)
 
         # Usuario reconocido (solo etiqueta segura)
         if state.user_label:
-            draw.text((24, 146), f"Hola, {state.user_label[:24]}", fill=(215, 238, 255), font=self._font_md)
+            draw.text((20, 112), f"Hola, {state.user_label[:24]}", fill=(215, 238, 255), font=self._font_md)
 
         # Marcador visible de preguntas en búsqueda en Odonato
         if state.pending_queries > 0:
             badge_text = f"En curso sin resp: {state.pending_queries}"
-            draw.rectangle([(235, 140), (self.width - 18, 182)], fill=(185, 115, 20), outline=(255, 225, 130), width=2)
-            draw.text((246, 148), badge_text, fill=(255, 255, 255), font=self._font_sm)
+            draw.rectangle([(235, 106), (self.width - 14, 144)], fill=(185, 115, 20), outline=(255, 225, 130), width=2)
+            draw.text((246, 114), badge_text, fill=(255, 255, 255), font=self._font_sm)
 
         # Subtítulo / recordatorio / alerta legible
         if state.subtitle:
-            draw.rectangle([(18, 200), (self.width - 18, 296)], fill=(15, 22, 32), outline=(180, 200, 220), width=2)
-            draw.text((30, 222), state.subtitle[:42], fill=(255, 255, 255), font=self._font_md)
+            draw.rectangle([(14, 156), (self.width - 14, 240)], fill=(15, 22, 32), outline=(180, 200, 220), width=2)
+            draw.text((26, 184), state.subtitle[:42], fill=(255, 255, 255), font=self._font_md)
+
+        # Barra inferior táctil: volumen (- / % / +) y botón de apagado
+        draw.rectangle([(0, 248), (self.width, self.height)], fill=(12, 18, 26))
+        for btn in TOUCH_BUTTONS:
+            if btn.id == "power":
+                fill = (210, 95, 15) if state.shutdown_confirm else (165, 35, 35)
+                outline = (255, 225, 130) if state.shutdown_confirm else (255, 150, 150)
+                label = "¿CONFIRMAR?" if state.shutdown_confirm else btn.label
+                font = self._font_sm if state.shutdown_confirm else self._font_md
+            else:
+                fill = (34, 58, 86)
+                outline = (140, 185, 230)
+                label = btn.label
+                font = self._font_md
+            draw.rectangle([(btn.x1, btn.y1), (btn.x2, btn.y2)], fill=fill, outline=outline, width=2)
+            self._draw_centered_text(draw, (btn.x1, btn.y1, btn.x2, btn.y2), label, font, (255, 255, 255))
+
+        # Indicador numérico del volumen actual entre - VOL y + VOL
+        draw.rectangle([(114, 254), (190, 310)], fill=(20, 30, 44), outline=(95, 125, 160), width=1)
+        self._draw_centered_text(draw, (114, 254, 190, 310), f"{state.volume_percent}%", self._font_md, (230, 245, 255))
 
         return img.tobytes()
-

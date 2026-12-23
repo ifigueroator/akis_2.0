@@ -119,6 +119,17 @@ class AkisSettings(BaseSettings):
     akis_display_rst_pin: int = 15
     akis_display_dc_pin: int = 31
 
+    # Pantalla táctil SPI XPT2046
+    akis_touch_enabled: bool = True
+    akis_touch_spi_bus: int = 1
+    akis_touch_spi_device: int = 1
+    akis_touch_spi_speed_hz: int = 500000
+    akis_touch_gpio_chip: str = "/dev/gpiochip2"
+    akis_touch_irq_pin: int = 14
+    akis_touch_swap_xy: bool = True
+    akis_touch_invert_x: bool = True
+    akis_touch_invert_y: bool = True
+
     # Concurrencia, colas acotadas y timeouts
     akis_event_queue_maxsize: int = Field(default=256, ge=16, le=4096)
     akis_default_task_timeout_s: float = Field(default=10.0, gt=0.1, le=120.0)

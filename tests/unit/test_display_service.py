@@ -35,3 +35,120 @@ async def test_display_service_renders_all_modes_non_blocking() -> None:
     await svc.stop()
     assert backend.is_open is False
 
+
+
+import asyncio
+from unittest.mock import AsyncMock
+
+from src.biometrics.session import IdentitySessionManager
+from src.coordinator import AkisInteractiveCoordinator
+from src.core.events import BoundedEventBus, Event
+from src.display.touch import NullTouchBackend, TouchPoint, TouchService, map_raw_to_screen
+from src.interfaces.display import TOUCH_BUTTONS, hit_test_touch_button
+from src.memory import AkisCacheDB
+from src.odonato_client import BiometricSyncService
+from src.routines import ReminderService, RoutineManager
+
+
+def test_map_raw_to_screen_clamps_and_inverts() -> None:
+    assert map_raw_to_screen(200, 200, invert_x=True) == (479, 0)
+    assert map_raw_to_screen(3900, 3900, invert_x=True) == (0, 319)
+    assert map_raw_to_screen(0, 4095, swap_xy=True, invert_x=False, invert_y=True) == (479, 319)
+
+
+def test_hit_test_touch_button_matches_all_buttons() -> None:
+    for btn in TOUCH_BUTTONS:
+        cx = (btn.x1 + btn.x2) // 2
+        cy = (btn.y1 + btn.y2) // 2
+        assert hit_test_touch_button(cx, cy) == btn.id
+    assert hit_test_touch_button(150, 280) is None
+    assert hit_test_touch_button(100, 100) is None
+
+
+async def test_touch_service_debounces_and_emits_tap() -> None:
+    backend = NullTouchBackend()
+    taps = []
+
+    async def on_tap(pt: TouchPoint) -> None:
+        taps.append(pt)
+
+    svc = TouchService(backend=backend, on_tap=on_tap, poll_interval_s=0.01, debounce_s=0.02)
+    await svc.start()
+    backend.next_point = TouchPoint(x=60, y=280, raw_x=2000, raw_y=2000, pressure=500)
+    await asyncio.sleep(0.05)
+    assert len(taps) == 1  # held down -> still 1 tap
+
+    backend.next_point = None
+    await asyncio.sleep(0.03)
+    backend.next_point = TouchPoint(x=240, y=280, raw_x=1500, raw_y=2000, pressure=500)
+    await asyncio.sleep(0.04)
+    assert len(taps) == 2
+    assert svc.health_check().state == HealthState.HEALTHY
+    await svc.stop()
+
+
+def test_renderer_renders_volume_and_shutdown_confirm() -> None:
+    renderer = AccessibleUIRenderer(480, 320)
+    raw = renderer.render_rgb888(
+        DisplayState(
+            mode=DisplayMode.IDLE,
+            title="AKIS 2.0",
+            subtitle="Listo para conversar",
+            volume_percent=60,
+            shutdown_confirm=True,
+        )
+    )
+    assert len(raw) == 480 * 320 * 3
+
+
+async def test_coordinator_touch_volume_and_two_tap_poweroff(tmp_path) -> None:
+    bus = BoundedEventBus()
+    await bus.start()
+    cache = AkisCacheDB(tmp_path / "cache.db")
+
+    class _FakeSync:
+        def __init__(self):
+            self.is_online = False
+
+    class _FakeOrch:
+        def __init__(self):
+            self.remote_tasks = type("RT", (), {"pending_records": staticmethod(lambda **kw: [])})()
+
+    display = DisplayService(backend=NullDisplayBackend())
+    await display.start()
+    coord = AkisInteractiveCoordinator(
+        bus=bus,
+        orchestrator=_FakeOrch(),  # type: ignore[arg-type]
+        display=display,
+        sessions=IdentitySessionManager(cache),
+        cache=cache,
+        sync_svc=_FakeSync(),
+        routines=RoutineManager(),
+        reminders=ReminderService(cache),
+    )
+    coord._apply_system_volume = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    coord._execute_poweroff = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    coord._sync_volume_from_system = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    await coord.start()
+
+    await bus.publish(Event(topic="TOUCH_TAP", payload={"x": 240, "y": 280}))  # vol_up
+    await asyncio.sleep(0.05)
+    assert coord._volume_percent == 35
+    coord._apply_system_volume.assert_awaited_with(35)
+
+    await bus.publish(Event(topic="TOUCH_TAP", payload={"x": 60, "y": 280}))  # vol_down
+    await asyncio.sleep(0.05)
+    assert coord._volume_percent == 25
+
+    await bus.publish(Event(topic="TOUCH_TAP", payload={"x": 380, "y": 280}))  # power 1st tap
+    await asyncio.sleep(0.05)
+    assert coord._execute_poweroff.await_count == 0
+    assert display._last_state.shutdown_confirm is True
+
+    await bus.publish(Event(topic="TOUCH_TAP", payload={"x": 380, "y": 280}))  # power 2nd tap
+    await asyncio.sleep(0.05)
+    assert coord._execute_poweroff.await_count == 1
+
+    await coord.stop()
+    await display.stop()
+    await bus.stop()

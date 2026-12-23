@@ -53,7 +53,7 @@ class VoicePipelineService:
         self.wake_word = wake_word.strip().lower()
         self.followup_window_s = followup_window_s
         if self.wake_word == "robot":
-            pattern = r"\brobot|\b(robod|robop|robote|rebote|rob[oó]|roboto|robor|roda|rot|rod|rob|rolo|rodo|rode|robert|roo|rue)\b"
+            pattern = r"\brobot|\b(robod|robop|robote|rebote|rob[oó]|roboto|robor|roda|rot|rod|rob|rolo|rodo|rode|robert|roo|rue|cropot|groot|crawad)\b"
         elif self.wake_word:
             pattern = rf"\b{re.escape(self.wake_word)}\b"
         else:
@@ -158,10 +158,10 @@ class VoicePipelineService:
                     text = await self.stt.transcribe(action.completed_utterance, self.sample_rate, "es")
                     if text and _HALLUCINATION_RE.match(text):
                         text = ""
+                    heard_norm = re.sub(r"[^a-záéíóúñ0-9\s]", "", text.lower()).strip() if text else ""
+                    has_explicit_wake = bool(text and self._wake_re and self._wake_re.search(text))
                     if text and self._last_spoken_norm and (time.monotonic() - self._last_spoken_ts) <= 10.0:
-                        heard_norm = re.sub(r"[^a-záéíóúñ0-9\s]", "", text.lower()).strip()
                         since_spoken = time.monotonic() - self._last_spoken_ts
-                        has_explicit_wake = bool(self._wake_re and self._wake_re.search(text))
                         if len(heard_norm) >= 8 and heard_norm in self._last_spoken_norm:
                             logger.info(f"Eco propio descartado: {text}")
                             text = ""
@@ -192,6 +192,15 @@ class VoicePipelineService:
                         if not stripped:
                             logger.info(f"Wake-word sola detectada ('{text}'); esperando pregunta")
                             await self.bus.publish(Event(topic="VOICE_LISTENING", priority=EventPriority.HIGH))
+                        elif (
+                            not has_explicit_wake
+                            and len(heard_norm.split()) == 1
+                            and heard_norm not in {"si", "sí", "no", "ok", "claro", "dale", "bueno"}
+                        ):
+                            logger.info(f"Palabra suelta ignorada en seguimiento: {text}")
+                            await self.bus.publish(
+                                Event(topic="VOICE_IGNORED", payload={"text": text}, priority=EventPriority.HIGH)
+                            )
                         else:
                             logger.info(f"STT activado ('{self.wake_word}'): {text}")
                             await self.bus.publish(

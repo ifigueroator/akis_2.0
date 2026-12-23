@@ -10,11 +10,13 @@ from src.biometrics import BiometricMatcher, FaceApiExtractor, PassiveLivenessEv
 from src.biometrics.session import ActiveSession, IdentitySessionManager
 from src.camera import GStreamerCameraService
 from src.cognitive import ConversationOrchestrator
+from src.cognitive.orchestrator import _LEADING_WAKE_RE
+from src.cognitive.recall import _RECALL_RE, _REMEMBER_RE
 from src.core.events import BoundedEventBus, Event
 from src.core.logging import get_logger
 from src.display import DisplayService
 from src.interfaces.biometrics import IdentityState
-from src.interfaces.display import DisplayMode, DisplayState
+from src.interfaces.display import DisplayMode, DisplayState, hit_test_touch_button
 from src.memory import AkisCacheDB
 from src.odonato_client import BiometricSyncService
 from src.routines import ReminderService, RoutineManager
@@ -35,6 +37,10 @@ _REMINDER_READ_RE = re.compile(
     r"\b(?:(?:qu[eé]|cu[aá]les?|algun[oa]?|alg[uú]n)\s+(?:son\s+(?:mis\s+)?)?recordatorios?"
     r"|(?:tuve|ten[ií]a|tengo|tendr[eé]|hay)\s+(?:o\s+(?:tuve|ten[ií]a|tengo|tendr[eé])\s+)?(?:alg[uú]n|algunos|mis)?\s*recordatorios?"
     r"|lee\s+(?:el\s+|los\s+)?recordatorios?)\b",
+    re.IGNORECASE,
+)
+_VERIFY_ID_RE = re.compile(
+    r"\b(?:verifica|confirma|autentica)\s+(?:mi\s+)?identidad\b",
     re.IGNORECASE,
 )
 
@@ -105,6 +111,11 @@ class AkisInteractiveCoordinator:
         self._bt_name = "EC713"
         self._bt_connected = False
         self._bt_last_check = 0.0
+        self._volume_percent: int = 25
+        self._shutdown_confirm_until: float = 0.0
+        self._shutdown_reset_task: Optional[asyncio.Task[None]] = None
+        self._last_display_mode: DisplayMode = DisplayMode.IDLE
+        self._last_display_subtitle: str = ""
 
         self.bus.subscribe("VOICE_LISTENING", self._on_voice_listening)
         self.bus.subscribe("VOICE_UTTERANCE_CAPTURED", self._on_utterance_captured)
@@ -114,6 +125,7 @@ class AkisInteractiveCoordinator:
         self.bus.subscribe("VOICE_BARGE_IN", self._on_barge_in)
         self.bus.subscribe("REMOTE_QUERY_COMPLETED", self._on_remote_completed)
         self.bus.subscribe("REMOTE_QUERY_FAILED", self._on_remote_failed)
+        self.bus.subscribe("TOUCH_TAP", self._on_touch_tap)
 
     async def start(self) -> None:
         if self._running:
@@ -148,13 +160,14 @@ class AkisInteractiveCoordinator:
         if self.camera is not None:
             self._vision_task = asyncio.create_task(self._vision_loop(), name="akis-vision-loop")
         self._reminder_task = asyncio.create_task(self._reminder_loop(), name="akis-reminder-loop")
+        await self._sync_volume_from_system()
         await self._refresh_bt_status(force=True)
         await self._update_display(DisplayMode.IDLE, "Listo para conversar")
         logger.info("AkisInteractiveCoordinator activo")
 
     async def stop(self) -> None:
         self._running = False
-        for task in (self._vision_task, self._reminder_task, self._mute_reset_task):
+        for task in (self._vision_task, self._reminder_task, self._mute_reset_task, self._shutdown_reset_task):
             if task is not None:
                 task.cancel()
                 try:
@@ -192,6 +205,60 @@ class AkisInteractiveCoordinator:
             return None
         return (sess.person_id, getattr(sess, "session_id", None))
 
+    async def verify_current_user_1to1(self, expected_person_id: Optional[str] = None) -> Optional[ActiveSession]:
+        """Ejecuta verificación facial 1:1 en vivo para elevar la sesión a AUTHENTICATED."""
+        sess = self.sessions.current_session()
+        target_id = expected_person_id or (sess.person_id if sess else None)
+        if not target_id or not self.camera or not self.detector or not self.detector.is_ready:
+            return None
+        if not self.face_extractor or not self.face_extractor.is_ready:
+            return None
+
+        gallery = await self.cache.load_active_gallery()
+        for attempt in range(3):
+            if attempt > 0:
+                await asyncio.sleep(0.25)
+            frame = await self.camera.get_latest_frame()
+            if frame is None or not frame.npu_data:
+                continue
+            dets = await asyncio.to_thread(self.detector.detect, frame.npu_data, frame.width, frame.height)
+            if not dets or dets[0].confidence < 0.75:
+                continue
+            q = self.quality.assess(frame.data, frame.width, frame.height, dets[0].bbox)
+            if not q.passed:
+                continue
+            if not self.liveness.evaluate_sync(frame.data, frame.width, frame.height, dets[0]):
+                continue
+            emb = await self.face_extractor.extract(frame.data, frame.width, frame.height)
+            if emb is None:
+                continue
+
+            decision = self.matcher.verify(target_id, emb, gallery, quality_ok=True, liveness_verified=True)
+            if decision.state != IdentityState.AUTHENTICATED:
+                logger.info(f"Verificación 1:1 rechazada para {target_id} ({decision.state.value}, score={decision.score})")
+                return None
+
+            verified_sess = await self.sessions.apply_decision(decision)
+            if verified_sess:
+                logger.info(f"Identidad verificada 1:1 (AUTHENTICATED): {verified_sess.display_name} (score={decision.score})")
+                try:
+                    await self.orchestrator.bridge.outbox.enqueue(
+                        "biometric_access_log",
+                        {
+                            "person_id": verified_sess.person_id,
+                            "status": "AUTHENTICATED",
+                            "score": float(decision.score or 0.0),
+                            "liveness_verified": True,
+                        },
+                        person_id=verified_sess.person_id,
+                    )
+                except Exception:
+                    pass
+            return verified_sess
+
+        logger.info(f"Verificación 1:1 sin descriptor facial tras 3 intentos para {target_id}")
+        return None
+
     async def handle_user_text(
         self,
         text: str,
@@ -204,6 +271,17 @@ class AkisInteractiveCoordinator:
         t0 = time.perf_counter()
         async with self._turn_lock:
             sess = self.sessions.refresh_current() if use_live_camera_session else session_override
+            clean_q = _LEADING_WAKE_RE.sub("", text).strip() or text.strip()
+            if (
+                use_live_camera_session
+                and sess is not None
+                and sess.person_id
+                and sess.state == IdentityState.KNOWN
+                and (_REMEMBER_RE.match(clean_q) or _RECALL_RE.search(clean_q))
+            ):
+                verified = await self.verify_current_user_1to1(sess.person_id)
+                if verified is not None:
+                    sess = verified
             owner = self._session_owner(sess)
             if self._interrupted_owner != owner:
                 self._interrupted_remainder.clear()
@@ -230,6 +308,17 @@ class AkisInteractiveCoordinator:
                             await self.voice.speak_response(s)
                         except Exception:
                             break
+            elif use_live_camera_session and _VERIFY_ID_RE.search(text):
+                verified = await self.verify_current_user_1to1(sess.person_id if sess else None)
+                if verified is not None:
+                    sess = verified
+                    reply = f"Identidad verificada, {verified.display_name}. Ya puedes guardar recuerdos o revisar tu historial."
+                else:
+                    reply = "No pude verificar tu identidad todavía. Por favor mira de frente a la cámara e inténtalo de nuevo."
+                source = "local"
+                task_id = None
+                if speak and self.voice is not None:
+                    await self._speak_sentences(reply)
             elif _REMINDER_READ_RE.search(text):
                 if sess is None or not sess.person_id or sess.state not in (IdentityState.KNOWN, IdentityState.AUTHENTICATED):
                     reply = "Para leer tus recordatorios personales necesito reconocerte primero frente a la cámara."
@@ -527,6 +616,8 @@ class AkisInteractiveCoordinator:
         if pending_count > 0 and mode in (DisplayMode.IDLE, DisplayMode.THINKING):
             label = "pregunta en curso sin responder" if pending_count == 1 else "preguntas en curso sin responder"
             effective_sub = f"Odonato: {pending_count} {label}"
+        self._last_display_mode = mode
+        self._last_display_subtitle = subtitle
         await self.display.render(
             DisplayState(
                 mode=mode,
@@ -537,19 +628,122 @@ class AkisInteractiveCoordinator:
                 pending_queries=pending_count,
                 bt_speaker_connected=self._bt_connected,
                 bt_speaker_name=self._bt_name,
+                volume_percent=self._volume_percent,
+                shutdown_confirm=(time.monotonic() < self._shutdown_confirm_until),
             )
         )
 
+    async def _sync_volume_from_system(self) -> None:
+        def _read_vol() -> Optional[int]:
+            import os
+            import re
+            import subprocess
+            env = dict(os.environ)
+            env.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
+            res = subprocess.run(
+                ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                env=env,
+            )
+            if res.returncode != 0:
+                return None
+            m = re.search(r"([0-9]+\.[0-9]+)", res.stdout)
+            if not m:
+                return None
+            return max(0, min(100, int(round(float(m.group(1)) * 100))))
+
+        try:
+            vol = await asyncio.to_thread(_read_vol)
+            if vol is not None:
+                self._volume_percent = vol
+        except Exception:
+            pass
+
+    async def _apply_system_volume(self, percent: int) -> bool:
+        def _set_vol() -> bool:
+            import os
+            import subprocess
+            env = dict(os.environ)
+            env.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
+            res = subprocess.run(
+                ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{percent / 100.0:.2f}"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                env=env,
+            )
+            return res.returncode == 0
+
+        try:
+            return await asyncio.to_thread(_set_vol)
+        except Exception as exc:
+            logger.warning(f"No se pudo ajustar volumen: {exc}")
+            return False
+
+    async def _execute_poweroff(self) -> None:
+        def _run_poweroff() -> None:
+            import subprocess
+            subprocess.run(["sudo", "-n", "/usr/sbin/poweroff"], check=False, timeout=5)
+
+        try:
+            await asyncio.to_thread(_run_poweroff)
+        except Exception as exc:
+            logger.error(f"Error ejecutando apagado: {exc}")
+
+    async def _on_touch_tap(self, event: Event) -> None:
+        x = int(event.payload.get("x", -1))
+        y = int(event.payload.get("y", -1))
+        btn_id = hit_test_touch_button(x, y)
+        if btn_id == "vol_down":
+            await self._adjust_volume(-10)
+        elif btn_id == "vol_up":
+            await self._adjust_volume(10)
+        elif btn_id == "power":
+            await self._handle_power_tap()
+
+    async def _adjust_volume(self, delta: int) -> None:
+        new_vol = max(0, min(100, self._volume_percent + delta))
+        self._volume_percent = new_vol
+        await self._apply_system_volume(new_vol)
+        logger.info(f"Volumen ajustado por touch a {new_vol}%")
+        await self._update_display(self._last_display_mode, self._last_display_subtitle)
+
+    async def _handle_power_tap(self) -> None:
+        now = time.monotonic()
+        if now >= self._shutdown_confirm_until:
+            self._shutdown_confirm_until = now + 5.0
+            if self._shutdown_reset_task is not None:
+                self._shutdown_reset_task.cancel()
+
+            async def _reset_confirm() -> None:
+                await asyncio.sleep(5.1)
+                if self._running and time.monotonic() >= self._shutdown_confirm_until:
+                    self._shutdown_confirm_until = 0.0
+                    await self._update_display(self._last_display_mode, "Listo para conversar")
+
+            self._shutdown_reset_task = asyncio.create_task(_reset_confirm(), name="akis-shutdown-confirm-reset")
+            await self._update_display(self._last_display_mode, "Toca de nuevo para apagar")
+            return
+
+        self._shutdown_confirm_until = 0.0
+        if self._shutdown_reset_task is not None:
+            self._shutdown_reset_task.cancel()
+            self._shutdown_reset_task = None
+        logger.warning("Apagado solicitado por botón táctil")
+        await self._update_display(DisplayMode.ALERT, "Apagando el sistema...")
+        await self._execute_poweroff()
+
     async def _vision_loop(self) -> None:
+        unknown_streak = 0
         while self._running:
             try:
                 has_sess = self.sessions.current_session() is not None
-                await asyncio.sleep(10.0 if has_sess else self.vision_interval_s)
+                await asyncio.sleep(5.0 if has_sess else self.vision_interval_s)
                 if self._turn_lock.locked():
                     continue
                 if not self.camera or not self.detector or not self.detector.is_ready:
-                    continue
-                if self.sessions.current_session() is not None:
                     continue
 
                 frame = await self.camera.get_latest_frame()
@@ -579,13 +773,25 @@ class AkisInteractiveCoordinator:
                 # Nota: identify() (1:N) produce KNOWN para saludo/personalización básica;
                 # acciones privadas exigen AUTHENTICATED (verificación 1:1 vía matcher.verify()).
                 decision = self.matcher.identify(emb, gallery, quality_ok=True, liveness_verified=True)
+                prev_sess = self.sessions.current_session()
                 if decision.state == IdentityState.KNOWN:
+                    unknown_streak = 0
+                    if prev_sess is not None and prev_sess.person_id == decision.person_id:
+                        self.sessions.touch()
+                        continue
                     sess = await self.sessions.apply_decision(decision)
                     if sess:
                         logger.info(f"Usuario reconocido: {sess.display_name} (score={decision.score})")
                         await self._update_display(DisplayMode.IDLE, f"Hola {sess.display_name}")
                 else:
                     logger.info(f"Visión: sin coincidencia ({decision.state.value}, score={decision.score})")
+                    if prev_sess is not None:
+                        unknown_streak += 1
+                        if unknown_streak >= 2:
+                            unknown_streak = 0
+                            self.sessions.clear()
+                            logger.info("Sesión anterior cerrada: rostro desconocido frente a la cámara")
+                            await self._update_display(DisplayMode.IDLE, "Listo para conversar")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
