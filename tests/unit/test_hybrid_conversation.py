@@ -129,3 +129,51 @@ async def test_local_first_suggestion_confirmation_and_failure_resilience(tmp_pa
     finally:
         await bus.stop()
         await cache.close()
+
+
+async def test_prefer_remote_when_online_with_automatic_local_fallback(tmp_path: Path) -> None:
+    cache = AkisCacheDB(db_path=tmp_path / "akis_cache2.db")
+    await cache.initialize()
+    outbox = LocalOutboxQueue(cache)
+    bus = BoundedEventBus(maxsize=16)
+    await bus.start()
+
+    try:
+        mem = tmp_path / "meminfo"
+        mem.write_text("MemAvailable: 3000000 kB\n", encoding="utf-8")
+        local_ai = LocalAIService(
+            llm_client=_FakeLocalLLM(),
+            telemetry=SystemTelemetryReader(thermal_root=tmp_path, meminfo_path=mem),
+        )
+        bridge = CognitiveContextBridge(cache=cache, outbox=outbox)
+
+        # 1. Odonato en línea -> responde directo desde Odonato sin pedir confirmación ni feedback
+        online_mgr = RemoteTaskManager(_FakeRemoteLLM(delay_s=0.01, fail=False), bus=bus)
+        orch_online = ConversationOrchestrator(
+            router=QueryRouter(),
+            local_ai=local_ai,
+            cognitive_bridge=bridge,
+            remote_tasks=online_mgr,
+            is_odonato_online_fn=lambda: True,
+            prefer_remote_when_online=True,
+        )
+        res_online = await orch_online.handle_user_turn("Explícame qué es una neurona", session=None)
+        assert res_online.source == "odonato"
+        assert res_online.immediate_text == "Respuesta extendida desde Odonato."
+        assert res_online.ask_feedback is False
+
+        # 2. Odonato falla o cae -> respaldo automático en motor local sin dejar mudo al robot
+        failing_mgr = RemoteTaskManager(_FakeRemoteLLM(delay_s=0.01, fail=True), bus=bus)
+        orch_fallback = ConversationOrchestrator(
+            router=QueryRouter(),
+            local_ai=local_ai,
+            cognitive_bridge=bridge,
+            remote_tasks=failing_mgr,
+            is_odonato_online_fn=lambda: True,
+            prefer_remote_when_online=True,
+        )
+        res_fb = await orch_fallback.handle_user_turn("Explícame qué es una neurona", session=None)
+        assert res_fb.source == "local"
+        assert res_fb.immediate_text == "Respuesta local inmediata."
+    finally:
+        await bus.stop()

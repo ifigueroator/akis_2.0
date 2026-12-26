@@ -10,6 +10,7 @@ from src.biometrics import BiometricMatcher, FaceApiExtractor, PassiveLivenessEv
 from src.biometrics.session import ActiveSession, IdentitySessionManager
 from src.camera import GStreamerCameraService
 from src.cognitive import ConversationOrchestrator
+from src.cognitive.proactive import ProactiveCompanion
 from src.cognitive.orchestrator import _LEADING_WAKE_RE
 from src.cognitive.recall import _RECALL_RE, _REMEMBER_RE
 from src.core.events import BoundedEventBus, Event
@@ -39,8 +40,16 @@ _REMINDER_READ_RE = re.compile(
     r"|lee\s+(?:el\s+|los\s+)?recordatorios?)\b",
     re.IGNORECASE,
 )
+_PROACTIVE_ON_RE = re.compile(
+    r"\b(?:activa|enciende|habilita|pon)\s+(?:el\s+)?modo\s+proactivo\b",
+    re.IGNORECASE,
+)
+_PROACTIVE_OFF_RE = re.compile(
+    r"\b(?:desactiva|apaga|deshabilita|quita)\s+(?:el\s+)?modo\s+proactivo\b",
+    re.IGNORECASE,
+)
 _VERIFY_ID_RE = re.compile(
-    r"\b(?:verifica|confirma|autentica)\s+(?:mi\s+)?identidad\b",
+    r"\b(?:verifica|confirma|autentica)\s+(?:mi\s+)?identidad\b|^\s*(?:robot[\s,]*)?soy\s+[a-záéíóúñ]{2,20}[\s.!]*$",
     re.IGNORECASE,
 )
 
@@ -98,6 +107,8 @@ class AkisInteractiveCoordinator:
 
         self._vision_task: Optional[asyncio.Task[None]] = None
         self._reminder_task: Optional[asyncio.Task[None]] = None
+        self._proactive_task: Optional[asyncio.Task[None]] = None
+        self.proactive = ProactiveCompanion(enabled=False)
         self._mute_reset_task: Optional[asyncio.Task[None]] = None
         self._running = False
         self._turn_lock = asyncio.Lock()
@@ -116,6 +127,11 @@ class AkisInteractiveCoordinator:
         self._shutdown_reset_task: Optional[asyncio.Task[None]] = None
         self._last_display_mode: DisplayMode = DisplayMode.IDLE
         self._last_display_subtitle: str = ""
+        self._last_response_source: str = ""
+        self._last_feedback_state: str = ""
+        self._last_turn_query: str = ""
+        self._last_turn_reply: str = ""
+        self._last_turn_user_id: Optional[str] = None
 
         self.bus.subscribe("VOICE_LISTENING", self._on_voice_listening)
         self.bus.subscribe("VOICE_UTTERANCE_CAPTURED", self._on_utterance_captured)
@@ -159,7 +175,14 @@ class AkisInteractiveCoordinator:
             asyncio.create_task(self._speak_welcome(), name="akis-welcome-greeting")
         if self.camera is not None:
             self._vision_task = asyncio.create_task(self._vision_loop(), name="akis-vision-loop")
+        try:
+            saved_proactive = await self.cache.get_meta("proactive_enabled")
+            if saved_proactive is not None:
+                self.proactive.set_enabled(saved_proactive == "1")
+        except Exception:
+            pass
         self._reminder_task = asyncio.create_task(self._reminder_loop(), name="akis-reminder-loop")
+        self._proactive_task = asyncio.create_task(self._proactive_loop(), name="akis-proactive-loop")
         await self._sync_volume_from_system()
         await self._refresh_bt_status(force=True)
         await self._update_display(DisplayMode.IDLE, "Listo para conversar")
@@ -167,7 +190,7 @@ class AkisInteractiveCoordinator:
 
     async def stop(self) -> None:
         self._running = False
-        for task in (self._vision_task, self._reminder_task, self._mute_reset_task, self._shutdown_reset_task):
+        for task in (self._vision_task, self._reminder_task, self._proactive_task, self._mute_reset_task, self._shutdown_reset_task):
             if task is not None:
                 task.cancel()
                 try:
@@ -176,6 +199,7 @@ class AkisInteractiveCoordinator:
                     pass
         self._vision_task = None
         self._reminder_task = None
+        self._proactive_task = None
         if self.voice is not None:
             await self.voice.stop()
         if self.face_extractor is not None:
@@ -215,9 +239,9 @@ class AkisInteractiveCoordinator:
             return None
 
         gallery = await self.cache.load_active_gallery()
-        for attempt in range(3):
+        for attempt in range(6):
             if attempt > 0:
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.2)
             frame = await self.camera.get_latest_frame()
             if frame is None or not frame.npu_data:
                 continue
@@ -256,7 +280,7 @@ class AkisInteractiveCoordinator:
                     pass
             return verified_sess
 
-        logger.info(f"Verificación 1:1 sin descriptor facial tras 3 intentos para {target_id}")
+        logger.info(f"Verificación 1:1 sin descriptor facial tras 6 intentos para {target_id}")
         return None
 
     async def handle_user_text(
@@ -286,6 +310,7 @@ class AkisInteractiveCoordinator:
             if self._interrupted_owner != owner:
                 self._interrupted_remainder.clear()
                 self._interrupted_owner = owner
+            self.proactive.record_user_activity()
             if sess and sess.person_id and sess.state != IdentityState.UNKNOWN:
                 self.routines.record_activity(sess.person_id)
 
@@ -308,6 +333,14 @@ class AkisInteractiveCoordinator:
                             await self.voice.speak_response(s)
                         except Exception:
                             break
+            elif _PROACTIVE_ON_RE.search(text) or _PROACTIVE_OFF_RE.search(text):
+                enable = bool(_PROACTIVE_ON_RE.search(text))
+                await self._set_proactive_enabled(enable, speak=False)
+                reply = "Modo proactivo activado. Conversaré contigo de vez en cuando si estás cerca." if enable else "Modo proactivo desactivado."
+                source = "local"
+                task_id = None
+                if speak and self.voice is not None:
+                    await self._speak_sentences(reply)
             elif use_live_camera_session and _VERIFY_ID_RE.search(text):
                 verified = await self.verify_current_user_1to1(sess.person_id if sess else None)
                 if verified is not None:
@@ -416,6 +449,11 @@ class AkisInteractiveCoordinator:
                 source = result.source
                 task_id = result.remote_task_id
 
+            self._last_response_source = source
+            self._last_feedback_state = ""
+            self._last_turn_query = clean_q
+            self._last_turn_reply = reply
+            self._last_turn_user_id = sess.person_id if sess else None
             if source == "delegated_async":
                 await self._update_display(DisplayMode.THINKING, "Preguntando a Odonato...")
             else:
@@ -547,6 +585,9 @@ class AkisInteractiveCoordinator:
             if not await self._is_remote_recipient_authorized(ev.payload):
                 return
             self._speech_cancelled = False
+            self._last_response_source = "odonato"
+            self._last_feedback_state = ""
+            self._last_turn_reply = text
             full_msg = f"Odonato responde que {text}"
             sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", full_msg) if s.strip()]
             if not sentences:
@@ -630,6 +671,9 @@ class AkisInteractiveCoordinator:
                 bt_speaker_name=self._bt_name,
                 volume_percent=self._volume_percent,
                 shutdown_confirm=(time.monotonic() < self._shutdown_confirm_until),
+                response_source=self._last_response_source,
+                feedback_state=self._last_feedback_state,
+                proactive_enabled=self.proactive.enabled,
             )
         )
 
@@ -702,6 +746,12 @@ class AkisInteractiveCoordinator:
             await self._adjust_volume(10)
         elif btn_id == "power":
             await self._handle_power_tap()
+        elif btn_id == "thumb_up":
+            await self._handle_feedback_tap(1)
+        elif btn_id == "thumb_down":
+            await self._handle_feedback_tap(-1)
+        elif btn_id == "proactive_toggle":
+            await self._set_proactive_enabled(not self.proactive.enabled, speak=True)
 
     async def _adjust_volume(self, delta: int) -> None:
         new_vol = max(0, min(100, self._volume_percent + delta))
@@ -709,6 +759,132 @@ class AkisInteractiveCoordinator:
         await self._apply_system_volume(new_vol)
         logger.info(f"Volumen ajustado por touch a {new_vol}%")
         await self._update_display(self._last_display_mode, self._last_display_subtitle)
+
+    async def _set_proactive_enabled(self, enabled: bool, *, speak: bool = True) -> None:
+        self.proactive.set_enabled(enabled)
+        try:
+            await self.cache.set_meta("proactive_enabled", "1" if enabled else "0")
+        except Exception as exc:
+            logger.warning(f"No se pudo guardar estado proactivo: {exc}")
+        msg = "Modo proactivo activado" if enabled else "Modo proactivo desactivado"
+        logger.info(msg)
+        await self._update_display(self._last_display_mode, msg)
+        if speak and self.voice is not None and not self._turn_lock.locked():
+            try:
+                await self.voice.speak_response(msg)
+            except Exception:
+                pass
+            await self._update_display(self._last_display_mode, "Listo para conversar")
+
+    async def _proactive_loop(self) -> None:
+        while self._running:
+            try:
+                await asyncio.sleep(15.0)
+                sess = self.sessions.current_session()
+                has_user = sess is not None and bool(sess.person_id) and sess.state != IdentityState.UNKNOWN
+                is_muted = bool(self.voice is not None and self.voice.is_muted())
+                if not self.proactive.can_initiate(
+                    has_recognized_user=has_user,
+                    is_busy=self._turn_lock.locked(),
+                    is_muted=is_muted,
+                ):
+                    continue
+                if self.proactive.awaiting_proactive_reply:
+                    self.proactive.record_ignored_or_declined()
+                async with self._turn_lock:
+                    sess = self.sessions.current_session()
+                    if sess is None or not sess.person_id:
+                        continue
+                    recent_topics: list[str] = []
+                    try:
+                        mems = await self.cache.search_memories(sess.person_id, limit=3)
+                        for m in mems:
+                            meta = m.get("metadata") or {}
+                            tp = str(meta.get("topic") or "").strip()
+                            if tp:
+                                recent_topics.append(tp)
+                    except Exception:
+                        pass
+                    msg = ""
+                    if self.orchestrator.is_odonato_online_fn() and recent_topics:
+                        remote_ai = getattr(self.orchestrator.remote_tasks, "remote_ai", None)
+                        if remote_ai is not None:
+                            try:
+                                from src.interfaces.ai import AIRequest
+                                req = AIRequest(
+                                    prompt=(
+                                        f"El usuario {sess.display_name} recientemente preguntó o habló sobre: '{recent_topics[0]}'. "
+                                        "Genera UNA sola pregunta breve, cálida y curiosa (máximo 20 palabras) para iniciar charla sobre por qué le interesó ese tema o profundizar en él."
+                                    ),
+                                    system_prompt="Eres un robot acompañante curioso y empático. Responde solo con la pregunta, sin comillas.",
+                                    person_id=sess.person_id,
+                                )
+                                resp = await asyncio.wait_for(remote_ai.generate(req), timeout=8.0)
+                                msg = (resp.text or "").strip().strip('"')
+                            except Exception:
+                                msg = ""
+                    if not msg:
+                        msg = self.proactive.next_local_opener(sess.display_name, recent_topics=recent_topics)
+                    self.proactive.mark_initiated()
+                    rec_fn = getattr(self.orchestrator, "record_proactive_message", None)
+                    if callable(rec_fn):
+                        rec_fn(sess, msg)
+                    logger.info(f"Iniciativa proactiva para {sess.display_name}: {msg}")
+                    await self._update_display(DisplayMode.SPEAKING, msg[:42])
+                    if self.voice is not None:
+                        try:
+                            await self.voice.speak_response(msg)
+                        except Exception as exc:
+                            logger.warning(f"Error en habla proactiva: {exc}")
+                    await self._update_display(DisplayMode.IDLE, msg[:42])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(f"Ciclo proactivo: {exc}")
+
+    async def _handle_feedback_tap(self, reward: int) -> None:
+        if not self._last_turn_reply:
+            await self._update_display(self._last_display_mode, "Sin respuesta para evaluar")
+            return
+        src = self._last_response_source or "local"
+        try:
+            await self.cache.save_response_feedback(
+                user_id=self._last_turn_user_id,
+                query_text=self._last_turn_query or "consulta",
+                response_text=self._last_turn_reply,
+                source=src,
+                reward=reward,
+            )
+        except Exception as exc:
+            logger.warning(f"No se pudo guardar feedback RL: {exc}")
+        self._last_feedback_state = "up" if reward > 0 else "down"
+        logger.info(f"Feedback RL guardado: reward={reward:+d} source={src} query={self._last_turn_query[:40]!r}")
+        if reward > 0:
+            await self._update_display(self._last_display_mode, "¡Gracias! Aprendí que estuvo bien.")
+            return
+        if src == "local" and self.orchestrator.is_odonato_online_fn() and self._last_turn_query:
+            await self._update_display(DisplayMode.THINKING, "Mejorando con Odonato...")
+            remote_ai = getattr(self.orchestrator.remote_tasks, "remote_ai", None)
+            if remote_ai is not None:
+                try:
+                    from src.interfaces.ai import AIRequest
+                    req = AIRequest(
+                        prompt=self._last_turn_query,
+                        system_prompt="El usuario rechazó la respuesta anterior por imprecisa. Da una respuesta clara, breve y correcta en español.",
+                        person_id=self._last_turn_user_id,
+                    )
+                    resp = await asyncio.wait_for(remote_ai.generate(req), timeout=15.0)
+                    better = (resp.text or "").strip()
+                    if better:
+                        self._last_response_source = "odonato"
+                        self._last_feedback_state = ""
+                        self._last_turn_reply = better
+                        await self._speak_sentences(better)
+                        await self._update_display(DisplayMode.IDLE, "")
+                        return
+                except Exception as exc:
+                    logger.warning(f"Error mejorando respuesta con Odonato: {exc}")
+        await self._update_display(self._last_display_mode, "Anotado, mejoraré esa respuesta.")
 
     async def _handle_power_tap(self) -> None:
         now = time.monotonic()

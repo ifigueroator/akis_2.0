@@ -112,6 +112,16 @@ CREATE TABLE IF NOT EXISTS alert_audit_log (
     detail TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS response_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT,
+    query_text TEXT NOT NULL,
+    response_text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    reward INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -632,3 +642,97 @@ class AkisCacheDB:
                 break
         return results
 
+
+
+    async def save_response_feedback(
+        self,
+        *,
+        user_id: Optional[str],
+        query_text: str,
+        response_text: str,
+        source: str,
+        reward: int,
+    ) -> None:
+        conn = self._require_conn()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            """
+            INSERT INTO response_feedback (user_id, query_text, response_text, source, reward, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, query_text[:300], response_text[:500], source or "local", 1 if reward > 0 else -1, now_iso),
+        )
+        await conn.commit()
+
+    async def get_feedback_summary(
+        self,
+        *,
+        user_id: Optional[str] = None,
+        query: Optional[str] = None,
+        limit: int = 3,
+    ) -> Dict[str, Any]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT source,
+                   SUM(CASE WHEN reward > 0 THEN 1 ELSE 0 END) AS likes,
+                   SUM(CASE WHEN reward < 0 THEN 1 ELSE 0 END) AS dislikes
+            FROM response_feedback
+            GROUP BY source
+            """
+        )
+        source_rows = await cur.fetchall()
+        source_scores: Dict[str, Dict[str, int]] = {}
+        total_likes = 0
+        total_dislikes = 0
+        for r in source_rows:
+            lk = int(r["likes"] or 0)
+            dl = int(r["dislikes"] or 0)
+            source_scores[str(r["source"])] = {"likes": lk, "dislikes": dl, "net": lk - dl}
+            total_likes += lk
+            total_dislikes += dl
+
+        if user_id:
+            cur2 = await conn.execute(
+                """
+                SELECT query_text, response_text, source, reward
+                FROM response_feedback
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (user_id, max(1, limit * 2)),
+            )
+        else:
+            cur2 = await conn.execute(
+                """
+                SELECT query_text, response_text, source, reward
+                FROM response_feedback
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, limit * 2),),
+            )
+        recent = [
+            {
+                "query": r["query_text"],
+                "response": r["response_text"],
+                "source": r["source"],
+                "reward": int(r["reward"]),
+            }
+            for r in await cur2.fetchall()
+        ]
+        if query:
+            terms = [t.lower() for t in query.split() if len(t) >= 4]
+            if terms:
+                def _rel(item: Dict[str, Any]) -> tuple[int, int]:
+                    q_low = str(item.get("query", "")).lower()
+                    hits = sum(1 for t in terms if t in q_low)
+                    return (hits, 1 if item.get("reward", 0) < 0 else 0)
+                recent.sort(key=_rel, reverse=True)
+        return {
+            "likes": total_likes,
+            "dislikes": total_dislikes,
+            "source_scores": source_scores,
+            "recent": recent[:limit],
+        }

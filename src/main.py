@@ -235,6 +235,7 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
         cognitive_bridge=bridge,
         remote_tasks=remote_tasks,
         is_odonato_online_fn=lambda: sync_svc.is_online and not remote_llm.is_circuit_open(),
+        prefer_remote_when_online=cfg.akis_prefer_odonato_for_reasoning,
     )
 
     capture = AlsaAudioCapture(

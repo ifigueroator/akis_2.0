@@ -53,7 +53,7 @@ class VoicePipelineService:
         self.wake_word = wake_word.strip().lower()
         self.followup_window_s = followup_window_s
         if self.wake_word == "robot":
-            pattern = r"\brobot|\b(robod|robop|robote|rebote|rob[oó]|roboto|robor|roda|rot|rod|rob|rolo|rodo|rode|robert|roo|rue|cropot|groot|crawad)\b"
+            pattern = r"\brobot|\b(robod|robop|robote|rebote|rob[oó]|roboto|robor|roda|rot|rod|rob|rolo|rodo|rode|robert|roo|rue|crobot|crod|cogod|grow-od|growod|pobot|popot|bobot|grotos|cropot|groot|crawad)\b"
         elif self.wake_word:
             pattern = rf"\b{re.escape(self.wake_word)}\b"
         else:

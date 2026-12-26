@@ -1,11 +1,13 @@
 """Orquestador local-first con sugerencia y confirmación del usuario para Odonato."""
 
+import asyncio
 from dataclasses import dataclass, field
 import re
 from typing import Awaitable, Callable, Dict, Optional
 
 from src.ai_local.service import LocalAIService
 from src.biometrics.session import ActiveSession
+from src.core.logging import get_logger
 from src.interfaces.ai import AIRequest
 
 from .bridge import CognitiveContextBridge
@@ -15,6 +17,8 @@ from .fast_path import FastPathResponder
 from .recall import ConversationRecallManager
 from .remote_tasks import RemoteTaskManager
 from .router import QueryRouter, RouteTarget
+
+logger = get_logger("cognitive.orchestrator")
 
 _CONFIRM_RE = re.compile(
     r"^\s*(s[ií]|c|se|claro|por\s+favor|dale|ok|bueno|cons[uú]ltalo|hazlo|adelante|est[aá]\s+bien|perfecto|correcto|bien)\b",
@@ -81,6 +85,7 @@ class ConversationOrchestrator:
         is_odonato_online_fn: Optional[Callable[[], bool]] = None,
         fast_path: Optional[FastPathResponder] = None,
         recall: Optional[ConversationRecallManager] = None,
+        prefer_remote_when_online: bool = False,
     ) -> None:
         self.router = router
         self.local_ai = local_ai
@@ -92,6 +97,7 @@ class ConversationOrchestrator:
         self.is_odonato_online_fn = is_odonato_online_fn or (lambda: True)
         self.fast_path = fast_path or FastPathResponder()
         self.recall = recall or ConversationRecallManager(cognitive_bridge)
+        self.prefer_remote_when_online = prefer_remote_when_online
 
         self._session_states: Dict[str, _SessionTurnState] = {
             "guest:none": _SessionTurnState(short_term=self._default_short_term)
@@ -212,6 +218,13 @@ class ConversationOrchestrator:
             state.short_term.add_assistant(msg)
             return TurnResult(immediate_text=msg, source="local")
 
+    def record_proactive_message(self, session: Optional[ActiveSession], text: str) -> None:
+        """Registra en memoria de corto plazo la pregunta proactiva para dar contexto a la respuesta."""
+        if not text.strip():
+            return
+        state = self._state_for(session)
+        state.short_term.add_assistant(text.strip())
+
     async def handle_user_turn(
         self,
         text: str,
@@ -289,9 +302,46 @@ class ConversationOrchestrator:
             state.short_term.add_assistant(fast_reply)
             return TurnResult(immediate_text=fast_reply, source="local")
 
-        # 4. Por defecto: siempre usar los modelos locales en la Radxa (con streaming si hay callback)
+        # 4. Odonato directo cuando está en línea (si está habilitado), con respaldo automático en NPU local
         state.last_user_query = clean_text
-        req = self._build_ai_request(clean_text, system_prompt, ctx.person_id, state)
+        rl_hint = ""
+        try:
+            summary = await self.bridge.cache.get_feedback_summary(user_id=ctx.person_id, query=clean_text, limit=3)
+            recent = summary.get("recent") or []
+            if recent:
+                liked = [f"'{r['query'][:30]}' -> '{r['response'][:50]}'" for r in recent if r["reward"] > 0]
+                disliked = [f"'{r['query'][:30]}' -> '{r['response'][:50]}'" for r in recent if r["reward"] < 0]
+                parts_rl = []
+                if liked:
+                    parts_rl.append("Valoradas bien: " + "; ".join(liked[:2]))
+                if disliked:
+                    parts_rl.append("Rechazadas (evitar estilo/error): " + "; ".join(disliked[:2]))
+                if parts_rl:
+                    rl_hint = "\nAprendizaje por reforzamiento: " + " | ".join(parts_rl)
+        except Exception:
+            pass
+        req = self._build_ai_request(clean_text, system_prompt + rl_hint, ctx.person_id, state)
+        remote_ai = getattr(self.remote_tasks, "remote_ai", None)
+        if self.prefer_remote_when_online and self.is_odonato_online_fn() and remote_ai is not None:
+            try:
+                remote_resp = await asyncio.wait_for(remote_ai.generate(req), timeout=15.0)
+                remote_text = (remote_resp.text or "").strip()
+                if remote_text:
+                    state.short_term.add_assistant(remote_text)
+                    await self.recall.save_turn_summary(session, clean_text, remote_text)
+                    state.awaiting_response_feedback = False
+                    if on_sentence is not None:
+                        buf = remote_text
+                        while True:
+                            sentence, buf = _pop_ready_sentence(buf)
+                            if sentence is None:
+                                break
+                            await on_sentence(sentence)
+                        if buf.strip():
+                            await on_sentence(buf.strip())
+                    return TurnResult(immediate_text=remote_text, source="odonato", ask_feedback=False)
+            except Exception as exc:
+                logger.warning(f"Odonato no disponible en turno directo ({exc}); usando respaldo local NPU")
         if on_sentence is not None:
             buf = ""
             parts: list[str] = []

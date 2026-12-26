@@ -21,7 +21,7 @@ _REMEMBER_RE = re.compile(
 _RECALL_RE = re.compile(
     r"(?:"
     r"(?:te\s+acuerdas|guardas|recuerdas)\s+(?:de\s+)?(?:qu[eé]\s+(?:hablamos|conversamos)|cuando\s+(?:hablamos|conversamos))"
-    r"|(?:qu[eé]|de\s+qu[eé]|cu[aá]les?\s+fueron)\s+(?:hablamos|conversamos|platicamos)"
+    r"|(?:(?:todo\s+)?lo\s+que|qu[eé]|de\s+qu[eé]|cu[aá]les?\s+fueron)\s+(?:hablamos|conversamos|platicamos|dijimos)"
     r"|(?:est[aá]bamos|estuvimos)\s+(?:hablando|conversando)"
     r"|(?:hace\s+un\s+rato|reci[eé]n|m[aá]s\s+temprano|hace\s+unas\s+horas)\s+(?:.*?)(?:habl|convers|dij|mencion)"
     r"|conversaciones\s+(?:pasadas|anteriores|de\s+ayer|de\s+hoy)"
