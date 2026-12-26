@@ -48,12 +48,17 @@ class PassiveLivenessEvaluator:
         if float(np.var(gray)) < self.min_texture_var:
             return False
 
-        if self._prev_crop is not None and self._prev_crop.shape == gray.shape:
-            mean_diff = float(np.mean(np.abs(gray - self._prev_crop)))
-            self._prev_crop = gray
+        # Normalizar a 32x32 para tolerar variaciones de +-px en bbox entre frames reales
+        ry = np.linspace(0, gray.shape[0] - 1, 32).astype(np.intp)
+        rx = np.linspace(0, gray.shape[1] - 1, 32).astype(np.intp)
+        gray_norm = gray[np.ix_(ry, rx)]
+
+        if self._prev_crop is not None and self._prev_crop.shape == gray_norm.shape:
+            mean_diff = float(np.mean(np.abs(gray_norm - self._prev_crop)))
+            self._prev_crop = gray_norm
             return mean_diff >= self.min_frame_diff
 
-        self._prev_crop = gray
+        self._prev_crop = gray_norm
         return False
 
     async def evaluate(self, frame_bytes: bytes, detection: FaceDetection, width: int = 640, height: int = 480) -> bool:
