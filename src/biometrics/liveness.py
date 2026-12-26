@@ -32,6 +32,9 @@ class PassiveLivenessEvaluator:
         frame_height: int,
         detection: FaceDetection,
     ) -> bool:
+        if frame_width <= 0 or frame_height <= 0 or len(rgb_bytes) != frame_width * frame_height * 3:
+            self.reset()
+            return False
         x1, y1, x2, y2 = detection.bbox
         x1, y1 = max(0, x1), max(0, y1)
         x2, y2 = min(frame_width, x2), min(frame_height, y2)
@@ -51,7 +54,7 @@ class PassiveLivenessEvaluator:
             return mean_diff >= self.min_frame_diff
 
         self._prev_crop = gray
-        return True
+        return False
 
     async def evaluate(self, frame_bytes: bytes, detection: FaceDetection, width: int = 640, height: int = 480) -> bool:
         return self.evaluate_sync(frame_bytes, width, height, detection)

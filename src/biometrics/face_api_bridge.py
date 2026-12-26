@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import math
 from pathlib import Path
 from typing import Optional
 from uuid import uuid4
@@ -49,20 +50,26 @@ class FaceApiExtractor:
         if self.modules_dir:
             args.append(self.modules_dir)
 
-        self._proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            logger.warning("Worker facial no disponible: %s", type(exc).__name__)
+            return False
         if self._proc.stdout is None:
             return False
         try:
             line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=15.0)
             info = json.loads(line.decode("utf-8"))
-            self._ready = bool(info.get("ready"))
+            self._ready = info.get("ready") is True
+            if not self._ready:
+                await self.stop()
             logger.info(f"face_api_worker listo (backend={info.get('backend')})")
             return self._ready
+        except asyncio.CancelledError:
+            await self.stop()
+            raise
         except Exception as exc:
             logger.error(f"Error iniciando face_api_worker: {exc}")
             await self.stop()
@@ -83,18 +90,26 @@ class FaceApiExtractor:
         ) + "\n"
 
         async with self._lock:
-            self._proc.stdin.write(payload.encode("utf-8"))
-            await self._proc.stdin.drain()
-            raw_line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=self.timeout_s)
-
-        if not raw_line:
-            return None
-        resp = json.loads(raw_line.decode("utf-8"))
+            if not self.is_ready or self._proc is None:
+                return None
+            try:
+                self._proc.stdin.write(payload.encode("utf-8"))
+                await asyncio.wait_for(self._proc.stdin.drain(), timeout=self.timeout_s)
+                raw_line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=self.timeout_s)
+                resp = json.loads(raw_line.decode("utf-8"))
+                if resp.get("id") != req_id:
+                    raise ValueError("Respuesta facial fuera de secuencia")
+            except asyncio.CancelledError:
+                await self.stop()
+                raise
+            except (OSError, ValueError, asyncio.TimeoutError, AttributeError):
+                await self.stop()
+                return None
         if not resp.get("ok") or not resp.get("found") or not resp.get("descriptor"):
             return None
 
         vec = tuple(float(x) for x in resp["descriptor"])
-        if len(vec) != 128:
+        if len(vec) != 128 or not all(math.isfinite(x) for x in vec):
             return None
 
         return EmbeddingRecord(

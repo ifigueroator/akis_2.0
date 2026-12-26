@@ -12,7 +12,7 @@ from .models import EmbeddingSpec, StoredIdentity
 def l2_normalize(vector: Sequence[float]) -> np.ndarray:
     arr = np.asarray(vector, dtype=np.float32)
     norm = float(np.linalg.norm(arr))
-    if norm <= 1e-12:
+    if arr.ndim != 1 or not np.isfinite(arr).all() or not np.isfinite(norm) or norm <= 1e-12:
         raise ContractViolationError("Vector biométrico nulo (norma ~ 0)")
     return arr / norm
 
@@ -74,7 +74,12 @@ class BiometricMatcher:
         for ident in gallery:
             if not ident.is_active or not self.expected_spec.is_compatible_with(ident.spec):
                 continue
-            s_vec = l2_normalize(ident.embedding)
+            try:
+                if len(ident.embedding) != self.expected_spec.dimension:
+                    continue
+                s_vec = l2_normalize(ident.embedding)
+            except (ContractViolationError, ValueError, TypeError):
+                continue
             cos = cosine_similarity(q_vec, s_vec)
             dist = l2_distance(q_vec, s_vec)
             candidates.append((cos, dist, ident))
@@ -93,9 +98,9 @@ class BiometricMatcher:
                 reasons=["below_threshold"],
             )
 
-        if len(candidates) > 1:
-            second_cos = candidates[1][0]
-            if (best_cos - second_cos) < self.min_ambiguity_margin and candidates[1][2].person_id != best_ident.person_id:
+        competitor = next((c for c in candidates[1:] if c[2].person_id != best_ident.person_id), None)
+        if competitor is not None:
+            if best_cos - competitor[0] < self.min_ambiguity_margin:
                 return BiometricDecision(
                     state=IdentityState.UNKNOWN,
                     score=round(best_cos, 4),
@@ -139,7 +144,12 @@ class BiometricMatcher:
         best_dist = float("inf")
         best_name = target_records[0].display_name
         for rec in target_records:
-            s_vec = l2_normalize(rec.embedding)
+            try:
+                if len(rec.embedding) != self.expected_spec.dimension:
+                    continue
+                s_vec = l2_normalize(rec.embedding)
+            except (ContractViolationError, ValueError, TypeError):
+                continue
             cos = cosine_similarity(q_vec, s_vec)
             dist = l2_distance(q_vec, s_vec)
             if cos > best_cos:

@@ -69,7 +69,7 @@ def test_passive_liveness_detects_static_or_flat_frames() -> None:
     det = FaceDetection(bbox=(20, 20, 100, 100), confidence=0.95)
     rng = np.random.default_rng(7)
     frame1 = rng.integers(50, 210, size=(120, 160, 3), dtype=np.uint8).tobytes()
-    assert ev.evaluate_sync(frame1, 160, 120, det) is True
+    assert ev.evaluate_sync(frame1, 160, 120, det) is False  # primer frame todavía no prueba movimiento
     # Frame idéntico congelado -> falla liveness
     assert ev.evaluate_sync(frame1, 160, 120, det) is False
 

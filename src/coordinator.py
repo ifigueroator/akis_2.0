@@ -953,7 +953,7 @@ class AkisInteractiveCoordinator:
                 if decision.state == IdentityState.KNOWN:
                     unknown_streak = 0
                     if prev_sess is not None and prev_sess.person_id == decision.person_id:
-                        self.sessions.touch()
+                        self.sessions.refresh_current()
                         continue
                     sess = await self.sessions.apply_decision(decision)
                     if sess:

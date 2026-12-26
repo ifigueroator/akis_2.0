@@ -42,6 +42,8 @@ class IdentitySessionManager:
         sess = self.current_session(now=now)
         if sess is None:
             return None
+        if sess.state == IdentityState.AUTHENTICATED:
+            return sess  # La conversación no extiende la autenticación.
         ref = now or datetime.now(timezone.utc)
         self._current = ActiveSession(
             person_id=sess.person_id,
@@ -63,7 +65,8 @@ class IdentitySessionManager:
         now: Optional[datetime] = None,
     ) -> Optional[ActiveSession]:
         ref = now or datetime.now(timezone.utc)
-        if decision.state not in (IdentityState.KNOWN, IdentityState.AUTHENTICATED) or not decision.person_id:
+        if decision.state not in (IdentityState.KNOWN, IdentityState.AUTHENTICATED) or not decision.person_id or not decision.liveness_verified:
+            self.clear()
             return None
 
         role = await self.cache.get_user_role(decision.person_id, now=ref)
@@ -107,7 +110,7 @@ class IdentitySessionManager:
             raise SecurityBoundaryError("Acción sensible requiere estado AUTHENTICATED (1:1)")
         # Revalidar en caché por si el usuario fue revocado o caducó offline
         role = await self.cache.get_user_role(sess.person_id, now=now)
-        if role is None or role not in allowed_roles:
+        if role is None or role not in allowed_roles or self.current_session(now=now) != sess:
             self._current = None
             raise SecurityBoundaryError("Permisos insuficientes o identidad revocada/caducada")
         return sess

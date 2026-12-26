@@ -4,7 +4,6 @@ from datetime import datetime, timedelta, timezone
 import json
 from typing import Any, Dict, List, Optional, Protocol, Sequence
 from uuid import uuid4
-import numpy as np
 
 from src.biometrics.session import ActiveSession
 from src.core.errors import SecurityBoundaryError
@@ -70,6 +69,7 @@ class CognitiveContextBridge:
         """Devuelve contexto cognitivo aislado por person_id; invitados reciben contexto neutro."""
         if (
             session is None
+            or session.expires_at <= datetime.now(timezone.utc)
             or not session.person_id
             or session.state not in (IdentityState.KNOWN, IdentityState.AUTHENTICATED)
         ):
@@ -89,8 +89,10 @@ class CognitiveContextBridge:
         if use_remote_memory and self.remote is not None:
             try:
                 profile = await self.remote.fetch_profile(person_id)
-                if profile is not None:
+                if profile is not None and str(profile.get("user_id")) == person_id:
                     await self.cache.upsert_cognitive_profiles([profile])
+                else:
+                    profile = None
                 if is_authenticated:
                     q_vec = await self.remote.embed_text(query)
                     mem_rows = await self.remote.search_memories(
@@ -110,8 +112,12 @@ class CognitiveContextBridge:
         if is_authenticated and not memories:
             memories = await self._search_local_memories(person_id, query)
 
+        if session.expires_at <= datetime.now(timezone.utc) or await self.cache.get_user_role(person_id) is None:
+            return CognitiveContext(person_id="guest")
         if profile is None:
             return CognitiveContext(person_id=person_id, memories=memories)
+        if not is_authenticated:
+            return CognitiveContext(person_id=person_id, preferred_tone=str(profile.get("preferred_tone") or "warm"), verbosity_level=int(profile.get("verbosity_level") or 2))
 
         return CognitiveContext(
             person_id=person_id,
@@ -141,7 +147,7 @@ class CognitiveContextBridge:
         scored.sort(key=lambda x: x[0], reverse=True)
         if scored:
             return [t for _, t in scored[: self.top_k]]
-        return [r["memory_text"] for r in rows[: min(2, self.top_k)]]
+        return []
 
     async def record_memory(
         self,
@@ -159,6 +165,7 @@ class CognitiveContextBridge:
         """Guarda un recuerdo en SQLite local y lo encola en outbox en una transacción atómica."""
         if (
             session is None
+            or session.expires_at <= datetime.now(timezone.utc)
             or not session.person_id
             or session.state != IdentityState.AUTHENTICATED
         ):
@@ -198,6 +205,8 @@ class CognitiveContextBridge:
                 meta[key] = raw_meta[key]
 
         clean_text = memory_text.strip()
+        if not clean_text or len(clean_text) > 4000:
+            raise ValueError("Recuerdo vacío o demasiado largo")
         return await self.cache.record_local_memory_with_outbox(
             memory_id=stable_id,
             user_id=session.person_id,
@@ -219,6 +228,7 @@ class CognitiveContextBridge:
         """Recupera conversaciones pasadas locales aisladas por person_id (solo AUTHENTICATED)."""
         if (
             session is None
+            or session.expires_at <= datetime.now(timezone.utc)
             or not session.person_id
             or session.state != IdentityState.AUTHENTICATED
         ):
