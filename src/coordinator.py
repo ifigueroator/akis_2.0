@@ -1425,13 +1425,27 @@ class AkisInteractiveCoordinator:
             await self.set_tablet_mode(True)
         if self.voice is None or not hasattr(self.voice, "stt"):
             raise RuntimeError("STT no disponible")
-        if not pcm16_bytes or len(pcm16_bytes) < 1600:
+        if not pcm16_bytes or len(pcm16_bytes) < 6400:
+            return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
+
+        from src.audio.vad import EnergyVAD
+        from src.speech.pipeline import _HALLUCINATION_RE
+
+        rms = EnergyVAD.compute_rms(pcm16_bytes)
+        if rms < 250.0:
+            return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
+
+        vad = getattr(self.voice, "vad", None)
+        gate_fn = getattr(vad, "has_speech_content", None)
+        if callable(gate_fn) and not gate_fn(pcm16_bytes, sample_rate, min_voiced_s=0.18):
+            logger.info(f"Audio tablet descartado por SileroVAD (rms={rms:.1f}, bytes={len(pcm16_bytes)})")
             return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
 
         text = await self.voice.stt.transcribe(pcm16_bytes, sample_rate, "es")
         text = (text or "").strip()
-        if not text:
+        if not text or _HALLUCINATION_RE.match(text):
             return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
+        logger.info(f"Audio tablet transcrito ({len(pcm16_bytes)}B, rms={rms:.0f}): {text!r}")
 
         import re
         heard_norm = re.sub(r"[^a-záéíóúñ0-9\s]", "", text.lower()).strip()

@@ -337,6 +337,7 @@ let tabletPcmChunks = [];
 let tabletSpeaking = false;
 let tabletSilenceSince = 0;
 let tabletSpeechStart = 0;
+let tabletSpeechFrames = 0;
 let switchingPeripherals = false;
 const tabletVideo = document.getElementById("tabletCamPreview");
 const tabletCanvas = document.createElement("canvas");
@@ -572,11 +573,15 @@ function downsampleTo16k(float32Arr, inRate) {
     return out;
   }
   const ratio = inRate / 16000;
-  const newLen = Math.round(float32Arr.length / ratio);
+  const newLen = Math.floor(float32Arr.length / ratio);
   const out = new Int16Array(newLen);
   for (let i = 0; i < newLen; i++) {
-    const idx = Math.min(float32Arr.length - 1, Math.floor(i * ratio));
-    const s = Math.max(-1, Math.min(1, float32Arr[idx]));
+    const start = Math.floor(i * ratio);
+    const end = Math.min(float32Arr.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    const count = Math.max(1, end - start);
+    for (let j = start; j < end; j++) sum += float32Arr[j];
+    const s = Math.max(-1, Math.min(1, sum / count));
     out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
   }
   return out;
@@ -723,15 +728,19 @@ async function toggleTabletPeripherals() {
         if (now - tabletSpeechStart > 10000) manualTalkTrigger();
         return;
       }
-      if (rms > 0.025) {
-        if (!tabletSpeaking) {
+      if (rms > 0.038) {
+        tabletSpeechFrames += 1;
+        if (!tabletSpeaking && tabletSpeechFrames >= 2) {
           tabletSpeaking = true;
           tabletSpeechStart = now;
           tabletPcmChunks = [];
         }
-        tabletSilenceSince = 0;
-        tabletPcmChunks.push(downsampleTo16k(input, tabletAudioCtx.sampleRate));
+        if (tabletSpeaking) {
+          tabletSilenceSince = 0;
+          tabletPcmChunks.push(downsampleTo16k(input, tabletAudioCtx.sampleRate));
+        }
       } else if (tabletSpeaking) {
+        tabletSpeechFrames = 0;
         tabletPcmChunks.push(downsampleTo16k(input, tabletAudioCtx.sampleRate));
         if (!tabletSilenceSince) tabletSilenceSince = now;
         if (now - tabletSilenceSince > 800 || now - tabletSpeechStart > 9000) {
@@ -739,6 +748,8 @@ async function toggleTabletPeripherals() {
           tabletSilenceSince = 0;
           flushTabletAudio();
         }
+      } else {
+        tabletSpeechFrames = 0;
       }
     };
     src.connect(tabletProcessor);
