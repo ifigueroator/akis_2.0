@@ -105,3 +105,34 @@ def test_tft_renderer_with_wifi_bars() -> None:
         )
         assert len(buf) == 480 * 320 * 3
 
+
+def test_tablet_vision_and_audio_endpoints() -> None:
+    async def fake_health() -> dict:
+        return {"status": "healthy", "components": {}}
+
+    async def fake_frame(jpeg_bytes: bytes) -> dict:
+        return {"ok": True, "recognized": True, "user_label": "Hola, Iván", "bytes": len(jpeg_bytes)}
+
+    async def fake_audio(pcm_bytes: bytes, sr: int) -> dict:
+        return {"ok": True, "heard": "hola", "reply": "hola", "sample_rate": sr, "bytes": len(pcm_bytes)}
+
+    app = create_akis_http_app(
+        health_eval_fn=fake_health,
+        api_token="secret-123",
+        tablet_frame_fn=fake_frame,
+        tablet_audio_fn=fake_audio,
+    )
+    client = TestClient(app)
+
+    assert client.post("/akis/vision/frame", content=b"123").status_code == 401
+    assert client.post("/akis/vision/frame", headers={"x-akis-token": "secret-123"}, content=b"").status_code == 400
+    r_f = client.post("/akis/vision/frame", headers={"x-akis-token": "secret-123"}, content=b"\xff\xd8\xfftest")
+    assert r_f.status_code == 200
+    assert r_f.json()["recognized"] is True
+
+    assert client.post("/akis/audio", content=b"1234").status_code == 401
+    assert client.post("/akis/audio", headers={"x-akis-token": "secret-123"}, content=b"").status_code == 400
+    r_a = client.post("/akis/audio?sample_rate=16000", headers={"x-akis-token": "secret-123"}, content=b"\x00\x01" * 100)
+    assert r_a.status_code == 200
+    assert r_a.json()["sample_rate"] == 16000
+

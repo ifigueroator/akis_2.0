@@ -344,6 +344,7 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
             }
 
         async def _http_chat_handler(text: str, speak: bool) -> dict:
+            use_tablet_audio = bool(speak and coordinator.is_tablet_mode())
             http_guest = ActiveSession(
                 person_id="http-guest",
                 display_name="Invitado HTTP",
@@ -352,7 +353,10 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
                 expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
             )
             result = await coordinator.handle_user_text(
-                text, speak=speak, use_live_camera_session=False, session_override=http_guest,
+                text,
+                speak=(speak and not use_tablet_audio),
+                use_live_camera_session=False,
+                session_override=http_guest,
             )
             tid = result.get("remote_task_id")
             if tid:
@@ -361,6 +365,8 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
                     result.update(reply=record.response_text, source="odonato")
                 else:
                     result.update(reply="No pude completar la consulta remota.", source="local")
+            if use_tablet_audio and result.get("reply"):
+                result["audio_wav_b64"] = await coordinator.synthesize_wav_b64(str(result["reply"]))
             return result
 
         is_non_loopback = cfg.akis_http_host not in ("127.0.0.1", "::1", "localhost")
@@ -374,8 +380,17 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
             kiosk_action_fn=coordinator.handle_kiosk_action,
             photos_list_fn=coordinator.list_vision_photos,
             photo_path_fn=coordinator.get_vision_photo_path,
+            tablet_frame_fn=coordinator.process_tablet_frame,
+            tablet_audio_fn=coordinator.process_tablet_audio,
         )
-        uv_config = uvicorn.Config(app, host=cfg.akis_http_host, port=cfg.akis_http_port, log_level="warning")
+        ssl_cert = Path(os.getenv("AKIS_SSL_CERT", "data/certs/akis.crt"))
+        ssl_key = Path(os.getenv("AKIS_SSL_KEY", "data/certs/akis.key"))
+        uv_kwargs = {"host": cfg.akis_http_host, "port": cfg.akis_http_port, "log_level": "warning"}
+        if ssl_cert.is_file() and ssl_key.is_file():
+            uv_kwargs["ssl_certfile"] = str(ssl_cert)
+            uv_kwargs["ssl_keyfile"] = str(ssl_key)
+            logger.info(f"API HTTP/Kiosko iniciando con HTTPS ({ssl_cert})")
+        uv_config = uvicorn.Config(app, **uv_kwargs)
         server = uvicorn.Server(uv_config)
 
         stop_event = asyncio.Event()

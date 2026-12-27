@@ -235,6 +235,8 @@ KIOSK_HTML = r"""<!DOCTYPE html>
         <div class="toggle-grid">
           <button id="btnProactive" class="btn active-off" onclick="toggleProactive()">🤖 Proactivo: OFF</button>
           <button id="btnOdonatoDirect" class="btn active-off" onclick="toggleOdonatoDirect()">🧠 Odonato directo: OFF</button>
+          <button id="btnPeripherals" class="btn active-off" onclick="toggleTabletPeripherals()">📱 Periféricos: RADXA</button>
+          <button id="btnTalkTablet" class="btn primary" onclick="manualTalkTrigger()" disabled style="opacity:0.45">🎙️ Hablar (Tablet)</button>
         </div>
       </div>
 
@@ -294,6 +296,24 @@ const TOKEN_KEY = "akis_kiosk_token";
 let stateCache = {};
 let shutdownArmed = false;
 let shutdownTimer = null;
+let tabletActive = false;
+let tabletStream = null;
+let tabletFrameTimer = null;
+let tabletHeartbeatTimer = null;
+let tabletAudioCtx = null;
+let tabletProcessor = null;
+let tabletPlayingAudio = false;
+let tabletManualListening = false;
+let tabletPcmChunks = [];
+let tabletSpeaking = false;
+let tabletSilenceSince = 0;
+let tabletSpeechStart = 0;
+const tabletVideo = document.createElement("video");
+tabletVideo.playsInline = true;
+tabletVideo.muted = true;
+const tabletCanvas = document.createElement("canvas");
+tabletCanvas.width = 640;
+tabletCanvas.height = 480;
 
 function getToken() {
   const params = new URLSearchParams(window.location.search);
@@ -413,6 +433,14 @@ function renderState(data) {
   const oOn = !!k.odonato_direct_enabled;
   oBtn.textContent = "🧠 Odonato directo: " + (oOn ? "ON" : "OFF");
   oBtn.className = "btn " + (oOn ? "active-on" : "active-off");
+
+  const pPer = document.getElementById("btnPeripherals");
+  const tBtn = document.getElementById("btnTalkTablet");
+  const tMode = tabletActive || !!k.tablet_mode;
+  pPer.textContent = "📱 Periféricos: " + (tMode ? "TABLET" : "RADXA");
+  pPer.className = "btn " + (tMode ? "active-on" : "active-off");
+  tBtn.disabled = !tabletActive;
+  tBtn.style.opacity = tabletActive ? "1" : "0.45";
 }
 
 async function refreshStatus() {
@@ -459,15 +487,197 @@ async function sendChat(ev) {
   input.value = "";
   document.getElementById("replyText").textContent = "Consultando...";
   try {
-    await apiFetch("/akis/chat", {
+    const res = await apiFetch("/akis/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text, speak })
     });
+    const data = await res.json();
+    if (data.audio_wav_b64) {
+      playBase64Wav(data.audio_wav_b64);
+    }
     await refreshStatus();
   } catch (e) {
     document.getElementById("replyText").textContent = "Error al enviar consulta.";
   }
+}
+
+function playBase64Wav(b64) {
+  if (!b64) return;
+  try {
+    tabletPlayingAudio = true;
+    const audio = new Audio("data:audio/wav;base64," + b64);
+    audio.onended = () => { tabletPlayingAudio = false; };
+    audio.onerror = () => { tabletPlayingAudio = false; };
+    audio.play().catch(() => { tabletPlayingAudio = false; });
+  } catch (e) {
+    tabletPlayingAudio = false;
+  }
+}
+
+function downsampleTo16k(float32Arr, inRate) {
+  if (inRate === 16000) {
+    const out = new Int16Array(float32Arr.length);
+    for (let i = 0; i < float32Arr.length; i++) {
+      const s = Math.max(-1, Math.min(1, float32Arr[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+  const ratio = inRate / 16000;
+  const newLen = Math.round(float32Arr.length / ratio);
+  const out = new Int16Array(newLen);
+  for (let i = 0; i < newLen; i++) {
+    const idx = Math.min(float32Arr.length - 1, Math.floor(i * ratio));
+    const s = Math.max(-1, Math.min(1, float32Arr[idx]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+
+async function flushTabletAudio() {
+  if (!tabletPcmChunks.length) return;
+  const chunks = tabletPcmChunks;
+  tabletPcmChunks = [];
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  if (total < 3200) return;
+  const merged = new Int16Array(total);
+  let off = 0;
+  for (const c of chunks) { merged.set(c, off); off += c.length; }
+  document.getElementById("modeTitle").textContent = "PENSANDO...";
+  try {
+    const res = await apiFetch("/akis/audio?sample_rate=16000", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: merged.buffer
+    });
+    const data = await res.json();
+    if (data.audio_wav_b64) playBase64Wav(data.audio_wav_b64);
+    await refreshStatus();
+  } catch (e) {
+    console.error("Error audio tablet:", e);
+  }
+}
+
+function manualTalkTrigger() {
+  if (!tabletActive) return;
+  const btn = document.getElementById("btnTalkTablet");
+  if (!tabletManualListening) {
+    tabletManualListening = true;
+    tabletPcmChunks = [];
+    tabletSpeaking = true;
+    tabletSpeechStart = Date.now();
+    btn.textContent = "⏹ Enviar voz";
+    btn.className = "btn warn";
+  } else {
+    tabletManualListening = false;
+    tabletSpeaking = false;
+    btn.textContent = "🎙️ Hablar (Tablet)";
+    btn.className = "btn primary";
+    flushTabletAudio();
+  }
+}
+
+async function sendTabletFrame() {
+  if (!tabletActive || !tabletVideo.videoWidth) return;
+  const ctx = tabletCanvas.getContext("2d");
+  ctx.drawImage(tabletVideo, 0, 0, tabletCanvas.width, tabletCanvas.height);
+  tabletCanvas.toBlob(async (blob) => {
+    if (!blob || !tabletActive) return;
+    try {
+      await apiFetch("/akis/vision/frame", {
+        method: "POST",
+        headers: { "Content-Type": "image/jpeg" },
+        body: blob
+      });
+    } catch (e) {}
+  }, "image/jpeg", 0.78);
+}
+
+async function toggleTabletPeripherals() {
+  if (tabletActive) {
+    stopTabletPeripherals();
+    await sendAction("set_tablet_mode", false);
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    alert("Tu navegador bloqueó cámara/micrófono. Asegúrate de abrir la página por HTTPS.");
+    return;
+  }
+  try {
+    tabletStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+    tabletVideo.srcObject = tabletStream;
+    await tabletVideo.play();
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    tabletAudioCtx = new AudioCtx();
+    const src = tabletAudioCtx.createMediaStreamSource(tabletStream);
+    tabletProcessor = tabletAudioCtx.createScriptProcessor(4096, 1, 1);
+    tabletProcessor.onaudioprocess = (ev) => {
+      if (!tabletActive || tabletPlayingAudio) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      let sum = 0;
+      for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+      const rms = Math.sqrt(sum / input.length);
+      const now = Date.now();
+      if (tabletManualListening) {
+        tabletPcmChunks.push(downsampleTo16k(input, tabletAudioCtx.sampleRate));
+        if (now - tabletSpeechStart > 10000) manualTalkTrigger();
+        return;
+      }
+      if (rms > 0.025) {
+        if (!tabletSpeaking) {
+          tabletSpeaking = true;
+          tabletSpeechStart = now;
+          tabletPcmChunks = [];
+        }
+        tabletSilenceSince = 0;
+        tabletPcmChunks.push(downsampleTo16k(input, tabletAudioCtx.sampleRate));
+      } else if (tabletSpeaking) {
+        tabletPcmChunks.push(downsampleTo16k(input, tabletAudioCtx.sampleRate));
+        if (!tabletSilenceSince) tabletSilenceSince = now;
+        if (now - tabletSilenceSince > 800 || now - tabletSpeechStart > 9000) {
+          tabletSpeaking = false;
+          tabletSilenceSince = 0;
+          flushTabletAudio();
+        }
+      }
+    };
+    src.connect(tabletProcessor);
+    tabletProcessor.connect(tabletAudioCtx.destination);
+
+    tabletActive = true;
+    await sendAction("set_tablet_mode", true);
+    sendTabletFrame();
+    tabletFrameTimer = setInterval(sendTabletFrame, 2500);
+    tabletHeartbeatTimer = setInterval(() => sendAction("tablet_heartbeat", true), 8000);
+    refreshStatus();
+  } catch (e) {
+    stopTabletPeripherals();
+    alert("No se pudo activar cámara/micrófono de la tablet: " + e.message);
+  }
+}
+
+function stopTabletPeripherals() {
+  tabletActive = false;
+  tabletManualListening = false;
+  tabletSpeaking = false;
+  tabletPcmChunks = [];
+  if (tabletFrameTimer) { clearInterval(tabletFrameTimer); tabletFrameTimer = null; }
+  if (tabletHeartbeatTimer) { clearInterval(tabletHeartbeatTimer); tabletHeartbeatTimer = null; }
+  if (tabletProcessor) { try { tabletProcessor.disconnect(); } catch (e) {} tabletProcessor = null; }
+  if (tabletAudioCtx) { try { tabletAudioCtx.close(); } catch (e) {} tabletAudioCtx = null; }
+  if (tabletStream) {
+    for (const tr of tabletStream.getTracks()) tr.stop();
+    tabletStream = null;
+  }
+  const btn = document.getElementById("btnTalkTablet");
+  if (btn) { btn.textContent = "🎙️ Hablar (Tablet)"; btn.className = "btn primary"; }
+  refreshStatus();
 }
 
 function confirmShutdown() {

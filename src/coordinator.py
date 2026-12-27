@@ -131,6 +131,11 @@ class AkisInteractiveCoordinator:
         self._wifi_ssid = ""
         self._wifi_signal = 0
         self._wifi_last_check = 0.0
+        self._tablet_mode: bool = False
+        self._tablet_last_seen: float = 0.0
+        self._tablet_last_jpeg: Optional[bytes] = None
+        self._tablet_last_jpeg_ts: float = 0.0
+        self._tablet_no_face_streak: int = 0
         self._volume_percent: int = 25
         self._shutdown_confirm_until: float = 0.0
         self._shutdown_reset_task: Optional[asyncio.Task[None]] = None
@@ -1001,6 +1006,41 @@ class AkisInteractiveCoordinator:
             await self._update_display(self._last_display_mode, "Anotado, mejoraré esa respuesta.")
 
     async def _capture_and_save_vision_frame(self) -> Optional[tuple[str, str]]:
+        use_tablet = (
+            self.is_tablet_mode()
+            and self._tablet_last_jpeg is not None
+            and (time.monotonic() - self._tablet_last_jpeg_ts) <= 15.0
+        )
+        if use_tablet:
+            tablet_jpeg = self._tablet_last_jpeg
+
+            def _save_tablet_jpeg() -> tuple[str, str]:
+                import base64
+                import os
+                from datetime import datetime
+
+                self._vision_dir.mkdir(parents=True, exist_ok=True)
+                fname = f"cap_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:19]}.jpg"
+                out_path = self._vision_dir / fname
+                out_path.write_bytes(tablet_jpeg)
+                try:
+                    os.chmod(out_path, 0o600)
+                except OSError:
+                    pass
+                existing = sorted(self._vision_dir.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+                for old in existing[15:]:
+                    try:
+                        old.unlink()
+                    except OSError:
+                        pass
+                return str(out_path), base64.b64encode(tablet_jpeg).decode("ascii")
+
+            try:
+                return await asyncio.to_thread(_save_tablet_jpeg)
+            except Exception as exc:
+                logger.warning(f"Error guardando captura visual tablet: {exc}")
+                return None
+
         if not self.camera:
             return None
         frame = await self.camera.get_latest_frame()
@@ -1099,6 +1139,8 @@ class AkisInteractiveCoordinator:
             try:
                 has_sess = self.sessions.current_session() is not None
                 await asyncio.sleep(5.0 if has_sess else self.vision_interval_s)
+                if self.is_tablet_mode():
+                    continue
                 if self._turn_lock.locked():
                     continue
                 if not self.camera or not self.detector or not self.detector.is_ready:
@@ -1232,6 +1274,154 @@ class AkisInteractiveCoordinator:
             "proactive_enabled": self.proactive.enabled,
             "odonato_direct_enabled": bool(getattr(self.orchestrator, "prefer_remote_when_online", False)),
             "odonato_online": self.sync_svc.is_online,
+            "tablet_mode": self.is_tablet_mode(),
+        }
+
+    def is_tablet_mode(self) -> bool:
+        """Indica si los periféricos activos son los de la tablet (con auto-retorno tras 20s sin señal)."""
+        if self._tablet_mode and (time.monotonic() - self._tablet_last_seen) > 20.0:
+            self._tablet_mode = False
+            if self.voice is not None and hasattr(self.voice, "remote_peripherals_active"):
+                self.voice.remote_peripherals_active = False
+            logger.info("Modo periféricos Tablet expirado por inactividad; volviendo a Radxa")
+        return self._tablet_mode
+
+    async def set_tablet_mode(self, enabled: bool) -> None:
+        self._tablet_mode = bool(enabled)
+        if self._tablet_mode:
+            self._tablet_last_seen = time.monotonic()
+            self._tablet_no_face_streak = 0
+        if self.voice is not None and hasattr(self.voice, "remote_peripherals_active"):
+            self.voice.remote_peripherals_active = self._tablet_mode
+        msg = "Periféricos: Tablet activa" if self._tablet_mode else "Periféricos: Radxa activa"
+        logger.info(msg)
+        await self._update_display(self._last_display_mode, msg)
+
+    async def synthesize_wav_b64(self, text: str) -> str:
+        """Sintetiza texto con Piper y devuelve audio WAV codificado en base64 para reproducir en tablet."""
+        import base64
+        import io
+        import wave
+
+        if not text or self.voice is None or not hasattr(self.voice, "tts"):
+            return ""
+        tts = self.voice.tts
+        synth_fn = getattr(tts, "synthesize_raw", None)
+        if not callable(synth_fn):
+            return ""
+        pcm = await synth_fn(text)
+        if not pcm:
+            return ""
+        sr = int(getattr(tts, "sample_rate", 22050) or 22050)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    async def process_tablet_frame(self, jpeg_bytes: bytes) -> Dict[str, Any]:
+        """Procesa un fotograma JPEG enviado desde la cámara de la tablet usando el pipeline biométrico."""
+        import io
+        from PIL import Image
+
+        self._tablet_last_seen = time.monotonic()
+        self._tablet_last_jpeg = jpeg_bytes
+        self._tablet_last_jpeg_ts = time.monotonic()
+        if not self._tablet_mode:
+            await self.set_tablet_mode(True)
+
+        if self._turn_lock.locked() or not self.detector or not self.detector.is_ready:
+            sess = self.sessions.current_session()
+            return {
+                "ok": True,
+                "user_label": f"Hola, {sess.display_name}" if (sess and sess.display_name) else "Hola",
+            }
+
+        def _decode_rgb() -> tuple[bytes, int, int]:
+            img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB").resize((640, 480))
+            return img.tobytes(), 640, 480
+
+        try:
+            rgb_bytes, width, height = await asyncio.to_thread(_decode_rgb)
+        except Exception as exc:
+            raise ValueError(f"Imagen JPEG inválida: {exc}")
+
+        dets = await asyncio.to_thread(self.detector.detect, rgb_bytes, width, height)
+        if not dets or dets[0].confidence < 0.75:
+            if self.sessions.current_session() is not None:
+                self._tablet_no_face_streak += 1
+                if self._tablet_no_face_streak >= 5:
+                    self._tablet_no_face_streak = 0
+                    self.sessions.clear()
+                    await self._update_display(DisplayMode.IDLE, "Listo para conversar")
+            sess = self.sessions.current_session()
+            return {
+                "ok": True,
+                "recognized": False,
+                "user_label": f"Hola, {sess.display_name}" if (sess and sess.display_name) else "Hola",
+            }
+
+        self._tablet_no_face_streak = 0
+        det = dets[0]
+        q = self.quality.assess(rgb_bytes, width, height, det.bbox)
+        if q.passed and self.liveness.evaluate_sync(rgb_bytes, width, height, det) and self.face_extractor and self.face_extractor.is_ready:
+            emb = await self.face_extractor.extract(rgb_bytes, width, height)
+            if emb is not None:
+                gallery = await self.cache.load_active_gallery()
+                decision = self.matcher.identify(emb, gallery, quality_ok=True, liveness_verified=True)
+                prev_sess = self.sessions.current_session()
+                if decision.state == IdentityState.KNOWN:
+                    if prev_sess is None or prev_sess.person_id != decision.person_id:
+                        sess = await self.sessions.apply_decision(decision)
+                        if sess:
+                            logger.info(f"Usuario reconocido (cámara tablet): {sess.display_name} (score={decision.score})")
+                            await self._update_display(DisplayMode.IDLE, f"Hola {sess.display_name}")
+                    else:
+                        self.sessions.refresh_current()
+
+        sess = self.sessions.current_session()
+        return {
+            "ok": True,
+            "recognized": bool(sess and sess.display_name),
+            "user_label": f"Hola, {sess.display_name}" if (sess and sess.display_name) else "Hola",
+        }
+
+    async def process_tablet_audio(self, pcm16_bytes: bytes, sample_rate: int = 16000) -> Dict[str, Any]:
+        """Transcribe audio PCM16 enviado desde el micrófono de la tablet y devuelve respuesta + WAV."""
+        self._tablet_last_seen = time.monotonic()
+        if not self._tablet_mode:
+            await self.set_tablet_mode(True)
+        if self.voice is None or not hasattr(self.voice, "stt"):
+            raise RuntimeError("STT no disponible")
+        if not pcm16_bytes or len(pcm16_bytes) < 1600:
+            return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
+
+        text = await self.voice.stt.transcribe(pcm16_bytes, sample_rate, "es")
+        text = (text or "").strip()
+        if not text:
+            return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
+
+        result = await self.handle_user_text(text, speak=False)
+        reply = (result.get("reply") or "").strip()
+        tid = result.get("remote_task_id")
+        if tid and hasattr(self.orchestrator, "remote_tasks"):
+            record = await self.orchestrator.remote_tasks.wait_result(tid)
+            if record and record.state.value == "completed":
+                reply = (record.response_text or "").strip()
+                result["source"] = "odonato"
+            else:
+                reply = "No pude completar la consulta remota."
+                result["source"] = "local"
+
+        wav_b64 = await self.synthesize_wav_b64(reply) if reply else ""
+        return {
+            "ok": True,
+            "heard": text,
+            "reply": reply,
+            "source": result.get("source", "local"),
+            "audio_wav_b64": wav_b64,
         }
 
     async def handle_kiosk_action(self, action: str, value: Any = None) -> Dict[str, Any]:
@@ -1241,7 +1431,12 @@ class AkisInteractiveCoordinator:
             delta = int(value) if value is not None else 0
             await self._adjust_volume(delta)
         elif act == "set_proactive":
-            await self._set_proactive_enabled(bool(value), speak=True)
+            await self._set_proactive_enabled(bool(value), speak=not self.is_tablet_mode())
+        elif act == "set_tablet_mode":
+            await self.set_tablet_mode(bool(value))
+        elif act == "tablet_heartbeat":
+            if self._tablet_mode:
+                self._tablet_last_seen = time.monotonic()
         elif act == "set_odonato_direct":
             enabled = bool(value)
             if hasattr(self.orchestrator, "prefer_remote_when_online"):

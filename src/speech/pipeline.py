@@ -70,6 +70,14 @@ class VoicePipelineService:
     def is_muted(self) -> bool:
         return time.monotonic() < self._muted_until
 
+    @property
+    def remote_peripherals_active(self) -> bool:
+        return getattr(self, "_remote_peripherals_active", False)
+
+    @remote_peripherals_active.setter
+    def remote_peripherals_active(self, val: bool) -> None:
+        self._remote_peripherals_active = bool(val)
+
     def _matches_wake_word(self, text: str) -> bool:
         if not self._wake_re:
             return True
@@ -136,6 +144,8 @@ class VoicePipelineService:
         async for chunk in self.capture.stream_chunks():
             if not self._running:
                 break
+            if self.remote_peripherals_active:
+                continue
             is_speech = await asyncio.to_thread(self.vad.is_speech, chunk, self.sample_rate)
             if self.turns.state == TurnState.SPEAKING and is_speech:
                 # Evitar que el eco del parlante Bluetooth dispare barge-in sobre su propia voz

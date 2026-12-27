@@ -3,7 +3,7 @@
 from hmac import compare_digest
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,8 @@ def create_akis_http_app(
     kiosk_action_fn: Optional[Callable[[str, Any], Awaitable[Dict[str, Any]]]] = None,
     photos_list_fn: Optional[Callable[[], List[str]]] = None,
     photo_path_fn: Optional[Callable[[str], Optional[Path]]] = None,
+    tablet_frame_fn: Optional[Callable[[bytes], Awaitable[Dict[str, Any]]]] = None,
+    tablet_audio_fn: Optional[Callable[[bytes, int], Awaitable[Dict[str, Any]]]] = None,
 ) -> FastAPI:
     if require_token and not api_token:
         raise ValueError("AKIS_API_TOKEN es obligatorio cuando la API HTTP escucha fuera de loopback")
@@ -124,5 +126,35 @@ def create_akis_http_app(
         if not body.text.strip():
             raise HTTPException(status_code=422, detail="Texto vacío")
         return await chat_handler_fn(body.text.strip(), body.speak)
+
+    @app.post("/akis/vision/frame")
+    async def akis_vision_frame(
+        request: Request,
+        x_akis_token: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _verify_token(x_akis_token)
+        if tablet_frame_fn is None:
+            raise HTTPException(status_code=503, detail="Visión remota no configurada")
+        jpeg_bytes = await request.body()
+        if not jpeg_bytes:
+            raise HTTPException(status_code=400, detail="Frame vacío")
+        try:
+            return await tablet_frame_fn(jpeg_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/akis/audio")
+    async def akis_audio(
+        request: Request,
+        sample_rate: int = Query(default=16000, ge=8000, le=48000),
+        x_akis_token: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _verify_token(x_akis_token)
+        if tablet_audio_fn is None:
+            raise HTTPException(status_code=503, detail="Audio remoto no configurado")
+        pcm_bytes = await request.body()
+        if not pcm_bytes:
+            raise HTTPException(status_code=400, detail="Audio vacío")
+        return await tablet_audio_fn(pcm_bytes, sample_rate)
 
     return app
