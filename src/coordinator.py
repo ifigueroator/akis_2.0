@@ -913,6 +913,7 @@ class AkisInteractiveCoordinator:
 
     async def _vision_loop(self) -> None:
         unknown_streak = 0
+        no_face_streak = 0
         while self._running:
             try:
                 has_sess = self.sessions.current_session() is not None
@@ -927,12 +928,19 @@ class AkisInteractiveCoordinator:
                     continue
 
                 dets = await asyncio.to_thread(self.detector.detect, frame.npu_data, frame.width, frame.height)
-                if not dets:
+                if not dets or dets[0].confidence < 0.75:
+                    if self.sessions.current_session() is not None:
+                        no_face_streak += 1
+                        if no_face_streak >= 3:
+                            no_face_streak = 0
+                            unknown_streak = 0
+                            self.sessions.clear()
+                            logger.info("Sesión anterior cerrada: sin rostro frente a la cámara (15s)")
+                            await self._update_display(DisplayMode.IDLE, "Listo para conversar")
                     continue
 
+                no_face_streak = 0
                 det = dets[0]
-                if det.confidence < 0.75:
-                    continue
                 q = self.quality.assess(frame.data, frame.width, frame.height, det.bbox)
                 if not q.passed:
                     continue
