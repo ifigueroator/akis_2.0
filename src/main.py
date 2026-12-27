@@ -370,6 +370,10 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
             api_token=cfg.akis_api_token.get_secret_value(),
             require_token=is_non_loopback,
             backend_info_fn=_backend_diagnostics,
+            kiosk_state_fn=coordinator.kiosk_state,
+            kiosk_action_fn=coordinator.handle_kiosk_action,
+            photos_list_fn=coordinator.list_vision_photos,
+            photo_path_fn=coordinator.get_vision_photo_path,
         )
         uv_config = uvicorn.Config(app, host=cfg.akis_http_host, port=cfg.akis_http_port, log_level="warning")
         server = uvicorn.Server(uv_config)

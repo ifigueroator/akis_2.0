@@ -1,0 +1,519 @@
+"""Interfaz web modo kiosko y panel de control para tablet (Lenovo TB-8505F 1280x800).
+
+Se sirve en ``GET /kiosk`` sin incrustar secretos en el HTML. La tablet recibe el
+token vía ``?token=...`` (almacenado en ``localStorage`` y limpiado de la URL) o
+mediante un diálogo de ingreso, y lo envía en ``x-akis-token`` en todas las
+peticiones a la API.
+"""
+
+from __future__ import annotations
+
+KIOSK_HTML = r"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>AKIS 2.0 — Kiosko y Panel de Control</title>
+<style>
+  :root {
+    --bg: #081018;
+    --panel: #101c29;
+    --panel-alt: #152536;
+    --border: #22384e;
+    --cyan: #22d3ee;
+    --cyan-soft: rgba(34, 211, 238, 0.16);
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #a855f7;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0;
+    background: radial-gradient(circle at 25% 20%, #102436 0%, var(--bg) 70%);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    height: 100%; overflow: hidden;
+    user-select: none;
+  }
+  .app {
+    display: grid;
+    grid-template-rows: 60px 1fr 78px;
+    height: 100vh;
+    padding: 12px 16px;
+    gap: 12px;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 16px; padding: 0 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 20px; letter-spacing: 0.5px; }
+  .dot {
+    width: 12px; height: 12px; border-radius: 50%; background: var(--cyan);
+    box-shadow: 0 0 12px var(--cyan);
+  }
+  .dot.offline { background: var(--red); box-shadow: 0 0 12px var(--red); }
+  .badges { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .badge {
+    background: var(--panel-alt); border: 1px solid var(--border);
+    border-radius: 999px; padding: 6px 14px; font-size: 13px; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .badge.ok { border-color: rgba(34,197,94,.45); color: #86efac; }
+  .badge.cyan { border-color: rgba(34,211,238,.45); color: #67e8f9; }
+  .badge.purple { border-color: rgba(168,85,247,.5); color: #d8b4fe; }
+  .badge.warn { border-color: rgba(245,158,11,.5); color: #fde68a; }
+
+  main {
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 14px;
+    min-height: 0;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 18px; padding: 18px;
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .face-card {
+    align-items: center; justify-content: space-between; text-align: center;
+    background: radial-gradient(circle at 50% 35%, rgba(34,211,238,0.10), var(--panel) 70%);
+  }
+  .orb-wrap {
+    position: relative; width: 148px; height: 148px;
+    display: flex; align-items: center; justify-content: center;
+    margin-top: 4px;
+  }
+  .orb {
+    width: 126px; height: 126px; border-radius: 50%;
+    border: 6px solid var(--cyan);
+    box-shadow: 0 0 28px rgba(34,211,238,0.45), inset 0 0 24px rgba(34,211,238,0.22);
+    transition: all .25s ease;
+  }
+  .orb.listening { border-color: var(--green); box-shadow: 0 0 34px rgba(34,197,94,0.6); transform: scale(1.05); }
+  .orb.thinking, .orb.analyzing { border-color: var(--amber); box-shadow: 0 0 34px rgba(245,158,11,0.55); animation: pulse 1.1s infinite; }
+  .orb.speaking { border-color: var(--purple); box-shadow: 0 0 34px rgba(168,85,247,0.6); animation: pulse .8s infinite; }
+  @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.07); } }
+
+  .mode-title { font-size: 28px; font-weight: 800; letter-spacing: 1px; margin: 6px 0 2px; }
+  .user-label { font-size: 18px; color: #67e8f9; font-weight: 600; margin-bottom: 10px; }
+
+  .reply-box {
+    width: 100%; flex: 1; min-height: 90px;
+    background: var(--panel-alt); border: 1px solid var(--border);
+    border-radius: 14px; padding: 14px 16px; text-align: left;
+    overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+  }
+  .reply-meta {
+    display: flex; justify-content: space-between; font-size: 12px; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 0.6px;
+  }
+  .reply-text { font-size: 17px; line-height: 1.45; color: var(--text); white-space: pre-wrap; user-select: text; }
+  .query-text { font-size: 13px; color: var(--muted); font-style: italic; }
+
+  .fb-row {
+    display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; width: 100%; margin-top: 10px;
+  }
+
+  .controls-card { gap: 12px; justify-content: space-between; }
+  .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin-bottom: 6px; }
+
+  .toggle-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .btn {
+    border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
+    border-radius: 14px; padding: 14px 12px; font-size: 15px; font-weight: 700;
+    cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px;
+    transition: transform .08s ease, border-color .2s ease, background .2s ease;
+    min-height: 54px;
+  }
+  .btn:active { transform: scale(0.97); }
+  .btn.active-on { background: rgba(34,197,94,0.18); border-color: var(--green); color: #bbf7d0; }
+  .btn.active-off { background: rgba(148,163,184,0.10); border-color: var(--border); color: var(--muted); }
+  .btn.good { background: rgba(34,197,94,0.16); border-color: rgba(34,197,94,0.55); color: #86efac; }
+  .btn.bad { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.55); color: #fca5a5; }
+  .btn.warn { background: rgba(245,158,11,0.16); border-color: rgba(245,158,11,0.55); color: #fde68a; }
+  .btn.danger { background: rgba(239,68,68,0.22); border-color: var(--red); color: #fecaca; }
+  .btn.primary { background: rgba(34,211,238,0.18); border-color: var(--cyan); color: #a5f3fc; }
+
+  .chat-form { display: flex; gap: 8px; }
+  .chat-input {
+    flex: 1; background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 12px; padding: 12px 14px; font-size: 15px; outline: none;
+  }
+  .chat-input:focus { border-color: var(--cyan); }
+
+  footer {
+    display: grid; grid-template-columns: 120px 1fr 120px 150px 170px;
+    gap: 10px; align-items: center;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 16px; padding: 10px 14px;
+  }
+  .vol-bar-wrap { display: flex; align-items: center; gap: 12px; padding: 0 8px; }
+  .vol-track { flex: 1; height: 12px; background: var(--bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .vol-fill { height: 100%; width: 50%; background: linear-gradient(90deg, var(--cyan), #38bdf8); transition: width .2s ease; }
+  .vol-pct { font-size: 18px; font-weight: 800; min-width: 52px; text-align: right; color: #67e8f9; }
+
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(4, 9, 14, 0.85);
+    display: none; align-items: center; justify-content: center; z-index: 50; padding: 24px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 18px;
+    width: min(920px, 96vw); max-height: 86vh; display: flex; flex-direction: column; padding: 18px; gap: 12px;
+  }
+  .modal-header { display: flex; justify-content: space-between; align-items: center; }
+  .photos-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 12px; overflow-y: auto; padding-right: 4px;
+  }
+  .photo-card {
+    background: var(--panel-alt); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; cursor: pointer; display: flex; flex-direction: column;
+  }
+  .photo-card img { width: 100%; height: 130px; object-fit: cover; display: block; }
+  .photo-card span { padding: 6px 8px; font-size: 11px; color: var(--muted); word-break: break-all; }
+  .photo-preview { display: none; flex-direction: column; gap: 10px; align-items: center; }
+  .photo-preview img { max-height: 60vh; max-width: 100%; border-radius: 12px; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div id="connDot" class="dot"></div>
+      <span>AKIS 2.0</span>
+      <span id="tempBadge" class="badge">-- °C</span>
+    </div>
+    <div class="badges">
+      <span id="btBadge" class="badge">BT: --</span>
+      <span id="sourceBadge" class="badge purple">IA: --</span>
+      <span id="odoBadge" class="badge">Odonato: --</span>
+      <button class="btn" style="min-height:36px;padding:6px 12px;font-size:12px" onclick="askToken(true)">Token</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card face-card">
+      <div class="orb-wrap"><div id="orb" class="orb"></div></div>
+      <div>
+        <div id="modeTitle" class="mode-title">EN ESPERA</div>
+        <div id="userLabel" class="user-label">Hola</div>
+      </div>
+      <div class="reply-box">
+        <div class="reply-meta">
+          <span id="replySource">Última respuesta</span>
+          <span id="feedbackState"></span>
+        </div>
+        <div id="queryText" class="query-text"></div>
+        <div id="replyText" class="reply-text">Esperando interacción...</div>
+      </div>
+      <div class="fb-row">
+        <button id="btnGood" class="btn good" onclick="sendAction('feedback', 1)">👍 BIEN</button>
+        <button id="btnBad" class="btn bad" onclick="sendAction('feedback', -1)">👎 MAL</button>
+        <button class="btn warn" onclick="sendAction('stop_tts')">🔇 SILENCIAR</button>
+      </div>
+    </section>
+
+    <section class="card controls-card">
+      <div>
+        <div class="section-title">Panel de Control de Funcionalidades</div>
+        <div class="toggle-grid">
+          <button id="btnProactive" class="btn active-off" onclick="toggleProactive()">🤖 Proactivo: OFF</button>
+          <button id="btnOdonatoDirect" class="btn active-off" onclick="toggleOdonatoDirect()">🧠 Odonato directo: OFF</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Enviar mensaje o prueba al robot</div>
+        <form class="chat-form" onsubmit="sendChat(event)">
+          <input id="chatInput" class="chat-input" type="text" placeholder="Escribe una pregunta para AKIS..." autocomplete="off">
+          <button class="btn primary" type="submit" style="min-width:110px">Enviar</button>
+        </form>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;color:var(--muted);cursor:pointer">
+          <input id="speakToggle" type="checkbox" checked style="width:18px;height:18px">
+          Hablar respuesta por el parlante Bluetooth
+        </label>
+      </div>
+
+      <div>
+        <div class="section-title">Herramientas rápidas</div>
+        <div class="toggle-grid">
+          <button class="btn primary" onclick="openPhotos()">📷 Galería de Fotos</button>
+          <button class="btn" onclick="refreshStatus()">🔄 Actualizar Estado</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <button class="btn" onclick="sendAction('volume_delta', -10)">🔉 - VOL</button>
+    <div class="vol-bar-wrap">
+      <div class="vol-track"><div id="volFill" class="vol-fill"></div></div>
+      <div id="volPct" class="vol-pct">50%</div>
+    </div>
+    <button class="btn" onclick="sendAction('volume_delta', 10)">🔊 + VOL</button>
+    <button id="btnScreen" class="btn" onclick="toggleFullscreen()">⛶ Pantalla</button>
+    <button id="btnPower" class="btn danger" onclick="confirmShutdown()">⏻ APAGAR</button>
+  </footer>
+</div>
+
+<div id="photosModal" class="modal-backdrop" onclick="if(event.target===this) closePhotos()">
+  <div class="modal">
+    <div class="modal-header">
+      <strong style="font-size:18px">Capturas de Visión (Radxa)</strong>
+      <button class="btn" style="min-height:40px;padding:6px 14px" onclick="closePhotos()">Cerrar</button>
+    </div>
+    <div id="photosGrid" class="photos-grid"></div>
+    <div id="photoPreview" class="photo-preview">
+      <img id="previewImg" alt="Captura">
+      <div style="display:flex;gap:10px">
+        <span id="previewName" class="badge"></span>
+        <button class="btn" style="min-height:40px" onclick="backToGrid()">Volver a galería</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const TOKEN_KEY = "akis_kiosk_token";
+let stateCache = {};
+let shutdownArmed = false;
+let shutdownTimer = null;
+
+function getToken() {
+  const params = new URLSearchParams(window.location.search);
+  const urlToken = params.get("token");
+  if (urlToken) {
+    localStorage.setItem(TOKEN_KEY, urlToken);
+    params.delete("token");
+    const cleanUrl = window.location.pathname + (params.toString() ? "?" + params.toString() : "");
+    window.history.replaceState({}, "", cleanUrl);
+    return urlToken;
+  }
+  return localStorage.getItem(TOKEN_KEY) || "";
+}
+
+function askToken(force = false) {
+  let tok = getToken();
+  if (!tok || force) {
+    const entered = window.prompt("Ingresa el token de AKIS (AKIS_API_TOKEN):", tok || "");
+    if (entered !== null && entered.trim()) {
+      tok = entered.trim();
+      localStorage.setItem(TOKEN_KEY, tok);
+      refreshStatus();
+    }
+  }
+  return tok;
+}
+
+async function apiFetch(path, options = {}) {
+  const tok = getToken();
+  const headers = Object.assign({}, options.headers || {}, tok ? { "x-akis-token": tok } : {});
+  const res = await fetch(path, Object.assign({}, options, { headers }));
+  if (res.status === 401) {
+    document.getElementById("connDot").classList.add("offline");
+    throw new Error("Token inválido o faltante");
+  }
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  return res;
+}
+
+function renderState(data) {
+  stateCache = data;
+  document.getElementById("connDot").classList.remove("offline");
+  const k = data.kiosk || {};
+  const tel = data.telemetry || {};
+
+  const temp = tel.max_temp_c != null ? tel.max_temp_c.toFixed(1) + " °C" : "-- °C";
+  document.getElementById("tempBadge").textContent = temp;
+
+  const btEl = document.getElementById("btBadge");
+  if (k.bt_speaker_connected) {
+    btEl.textContent = "BT: " + (k.bt_speaker_name || "Conectado");
+    btEl.className = "badge ok";
+  } else {
+    btEl.textContent = "BT: Desconectado";
+    btEl.className = "badge warn";
+  }
+
+  const src = k.response_source || "--";
+  const srcEl = document.getElementById("sourceBadge");
+  srcEl.textContent = "IA: " + src;
+  srcEl.className = src === "ODONATO" ? "badge purple" : "badge cyan";
+
+  const odoEl = document.getElementById("odoBadge");
+  const odoOn = k.odonato_online;
+  odoEl.textContent = odoOn === true ? "Odonato: Online" : (odoOn === false ? "Odonato: Offline" : "Odonato: --");
+  odoEl.className = odoOn ? "badge ok" : "badge warn";
+
+  const mode = (k.mode || "EN ESPERA").toUpperCase();
+  document.getElementById("modeTitle").textContent = mode;
+  document.getElementById("userLabel").textContent = k.user_label || "Hola";
+
+  const orb = document.getElementById("orb");
+  orb.className = "orb";
+  if (mode.includes("ESCUCH")) orb.classList.add("listening");
+  else if (mode.includes("PENS") || mode.includes("ANALIZ")) orb.classList.add("thinking");
+  else if (mode.includes("HABLANDO")) orb.classList.add("speaking");
+
+  document.getElementById("queryText").textContent = k.last_query ? "Tú: " + k.last_query : "";
+  document.getElementById("replyText").textContent = k.last_reply || k.subtitle || "Esperando interacción...";
+  document.getElementById("feedbackState").textContent = k.feedback_state || "";
+
+  const vol = k.volume_percent != null ? k.volume_percent : 50;
+  document.getElementById("volFill").style.width = vol + "%";
+  document.getElementById("volPct").textContent = vol + "%";
+
+  const pBtn = document.getElementById("btnProactive");
+  const pOn = !!k.proactive_enabled;
+  pBtn.textContent = "🤖 Proactivo: " + (pOn ? "ON" : "OFF");
+  pBtn.className = "btn " + (pOn ? "active-on" : "active-off");
+
+  const oBtn = document.getElementById("btnOdonatoDirect");
+  const oOn = !!k.odonato_direct_enabled;
+  oBtn.textContent = "🧠 Odonato directo: " + (oOn ? "ON" : "OFF");
+  oBtn.className = "btn " + (oOn ? "active-on" : "active-off");
+}
+
+async function refreshStatus() {
+  try {
+    const res = await apiFetch("/akis/status");
+    const data = await res.json();
+    renderState(data);
+  } catch (e) {
+    document.getElementById("connDot").classList.add("offline");
+  }
+}
+
+async function sendAction(action, value = null) {
+  try {
+    const res = await apiFetch("/akis/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, value })
+    });
+    const out = await res.json();
+    if (out.kiosk) renderState(Object.assign({}, stateCache, { kiosk: out.kiosk }));
+    else refreshStatus();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function toggleProactive() {
+  const current = !!(stateCache.kiosk && stateCache.kiosk.proactive_enabled);
+  sendAction("set_proactive", !current);
+}
+
+function toggleOdonatoDirect() {
+  const current = !!(stateCache.kiosk && stateCache.kiosk.odonato_direct_enabled);
+  sendAction("set_odonato_direct", !current);
+}
+
+async function sendChat(ev) {
+  ev.preventDefault();
+  const input = document.getElementById("chatInput");
+  const text = input.value.trim();
+  if (!text) return;
+  const speak = document.getElementById("speakToggle").checked;
+  input.value = "";
+  document.getElementById("replyText").textContent = "Consultando...";
+  try {
+    await apiFetch("/akis/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, speak })
+    });
+    await refreshStatus();
+  } catch (e) {
+    document.getElementById("replyText").textContent = "Error al enviar consulta.";
+  }
+}
+
+function confirmShutdown() {
+  const btn = document.getElementById("btnPower");
+  if (!shutdownArmed) {
+    shutdownArmed = true;
+    btn.textContent = "⚠ CONFIRMAR";
+    clearTimeout(shutdownTimer);
+    shutdownTimer = setTimeout(() => {
+      shutdownArmed = false;
+      btn.textContent = "⏻ APAGAR";
+    }, 5000);
+    return;
+  }
+  clearTimeout(shutdownTimer);
+  shutdownArmed = false;
+  btn.textContent = "Apagando...";
+  sendAction("shutdown", true);
+}
+
+function toggleFullscreen() {
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen().catch(() => {});
+  } else {
+    document.exitFullscreen().catch(() => {});
+  }
+}
+
+async function openPhotos() {
+  document.getElementById("photosModal").classList.add("open");
+  backToGrid();
+  const grid = document.getElementById("photosGrid");
+  grid.innerHTML = "<span style='color:var(--muted)'>Cargando fotos...</span>";
+  try {
+    const res = await apiFetch("/akis/photos");
+    const data = await res.json();
+    const files = data.photos || [];
+    if (!files.length) {
+      grid.innerHTML = "<span style='color:var(--muted)'>No hay capturas guardadas todavía.</span>";
+      return;
+    }
+    grid.innerHTML = "";
+    const tok = encodeURIComponent(getToken());
+    for (const name of files) {
+      const card = document.createElement("div");
+      card.className = "photo-card";
+      const img = document.createElement("img");
+      img.src = "/akis/photos/" + encodeURIComponent(name) + "?token=" + tok;
+      const lbl = document.createElement("span");
+      lbl.textContent = name;
+      card.appendChild(img);
+      card.appendChild(lbl);
+      card.onclick = () => showPreview(name, img.src);
+      grid.appendChild(card);
+    }
+  } catch (e) {
+    grid.innerHTML = "<span style='color:var(--red)'>No se pudieron cargar las fotos.</span>";
+  }
+}
+
+function showPreview(name, src) {
+  document.getElementById("photosGrid").style.display = "none";
+  document.getElementById("photoPreview").style.display = "flex";
+  document.getElementById("previewImg").src = src;
+  document.getElementById("previewName").textContent = name;
+}
+
+function backToGrid() {
+  document.getElementById("photoPreview").style.display = "none";
+  document.getElementById("photosGrid").style.display = "grid";
+}
+
+function closePhotos() {
+  document.getElementById("photosModal").classList.remove("open");
+}
+
+if (!getToken()) askToken(false);
+refreshStatus();
+setInterval(refreshStatus, 1000);
+</script>
+</body>
+</html>
+"""

@@ -1,16 +1,24 @@
-"""API HTTP mínima de AKIS 2.0 (/health, /akis/status y /akis/chat protegido por token)."""
+"""API HTTP mínima de AKIS 2.0 (/health, /kiosk, /akis/status, /akis/action, /akis/photos y /akis/chat)."""
 
 from hmac import compare_digest
-from typing import Any, Awaitable, Callable, Coroutine, Dict, Optional
-from fastapi import FastAPI, Header, HTTPException
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional
+from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from src.ai_local.telemetry import SystemTelemetryReader
+from src.core.kiosk_ui import KIOSK_HTML
 
 
 class ChatRequest(BaseModel):
     text: str = Field(min_length=1, max_length=1000)
     speak: bool = False
+
+
+class ActionRequest(BaseModel):
+    action: str = Field(min_length=1, max_length=64)
+    value: Any = None
 
 
 def create_akis_http_app(
@@ -21,16 +29,25 @@ def create_akis_http_app(
     require_token: bool = False,
     backend_info_fn: Optional[Callable[[], Dict[str, Any]]] = None,
     telemetry: Optional[SystemTelemetryReader] = None,
+    kiosk_state_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    kiosk_action_fn: Optional[Callable[[str, Any], Awaitable[Dict[str, Any]]]] = None,
+    photos_list_fn: Optional[Callable[[], List[str]]] = None,
+    photo_path_fn: Optional[Callable[[str], Optional[Path]]] = None,
 ) -> FastAPI:
     if require_token and not api_token:
         raise ValueError("AKIS_API_TOKEN es obligatorio cuando la API HTTP escucha fuera de loopback")
     app = FastAPI(title="AKIS 2.0 API", version="2.0.0")
     tel = telemetry or SystemTelemetryReader()
 
-    def _verify_token(x_akis_token: Optional[str]) -> None:
+    def _verify_token(x_akis_token: Optional[str], query_token: Optional[str] = None) -> None:
         if api_token:
-            if not x_akis_token or not compare_digest(x_akis_token.encode("utf-8"), api_token.encode("utf-8")):
+            candidate = x_akis_token or query_token
+            if not candidate or not compare_digest(candidate.encode("utf-8"), api_token.encode("utf-8")):
                 raise HTTPException(status_code=401, detail="Token x-akis-token inválido")
+
+    @app.get("/kiosk", response_class=HTMLResponse)
+    async def kiosk_page() -> HTMLResponse:
+        return HTMLResponse(content=KIOSK_HTML)
 
     @app.get("/health")
     async def health() -> Dict[str, Any]:
@@ -61,7 +78,40 @@ def create_akis_http_app(
                 "npu_temp_c": snap.npu_temp_c,
                 "mem_available_mb": snap.mem_available_mb,
             },
+            "kiosk": kiosk_state_fn() if kiosk_state_fn is not None else {},
         }
+
+    @app.post("/akis/action")
+    async def akis_action(
+        body: ActionRequest,
+        x_akis_token: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _verify_token(x_akis_token)
+        if kiosk_action_fn is None:
+            raise HTTPException(status_code=503, detail="Control kiosko no activo")
+        try:
+            return await kiosk_action_fn(body.action, body.value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/akis/photos")
+    async def akis_photos(x_akis_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+        _verify_token(x_akis_token)
+        return {"photos": photos_list_fn() if photos_list_fn is not None else []}
+
+    @app.get("/akis/photos/{filename}")
+    async def akis_photo_file(
+        filename: str,
+        x_akis_token: Optional[str] = Header(default=None),
+        token: Optional[str] = Query(default=None),
+    ) -> FileResponse:
+        _verify_token(x_akis_token, token)
+        if photo_path_fn is None:
+            raise HTTPException(status_code=404, detail="Galería no disponible")
+        path = photo_path_fn(filename)
+        if path is None:
+            raise HTTPException(status_code=404, detail="Foto no encontrada")
+        return FileResponse(path, media_type="image/jpeg")
 
     @app.post("/akis/chat")
     async def akis_chat(

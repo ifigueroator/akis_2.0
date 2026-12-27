@@ -1155,3 +1155,84 @@ class AkisInteractiveCoordinator:
                 raise
             except Exception as exc:
                 logger.debug(f"Ciclo recordatorios: {exc}")
+
+    def kiosk_state(self) -> Dict[str, Any]:
+        """Devuelve el estado completo para la interfaz kiosko/tablet en paralelo a la TFT."""
+        mode_labels = {
+            DisplayMode.IDLE: "EN ESPERA",
+            DisplayMode.LISTENING: "ESCUCHANDO...",
+            DisplayMode.THINKING: "PENSANDO...",
+            DisplayMode.SPEAKING: "HABLANDO",
+            DisplayMode.ALERT: "ANALIZANDO...",
+            DisplayMode.GALLERY: "GALERÍA",
+            DisplayMode.OFFLINE: "SIN CONEXIÓN",
+        }
+        sess = self.sessions.current_session()
+        user_label = f"Hola, {sess.display_name}" if (sess and sess.display_name) else "Hola"
+        return {
+            "mode": mode_labels.get(self._last_display_mode, str(self._last_display_mode.value).upper()),
+            "subtitle": self._last_display_subtitle,
+            "user_label": user_label,
+            "bt_speaker_connected": self._bt_connected,
+            "bt_speaker_name": self._bt_name,
+            "volume_percent": self._volume_percent,
+            "response_source": self._last_response_source,
+            "feedback_state": self._last_feedback_state,
+            "last_query": self._last_turn_query,
+            "last_reply": self._last_turn_reply,
+            "proactive_enabled": self.proactive.enabled,
+            "odonato_direct_enabled": bool(getattr(self.orchestrator, "prefer_remote_when_online", False)),
+            "odonato_online": self.sync_svc.is_online,
+        }
+
+    async def handle_kiosk_action(self, action: str, value: Any = None) -> Dict[str, Any]:
+        """Ejecuta una acción de control enviada desde el panel kiosko de la tablet."""
+        act = (action or "").strip().lower()
+        if act == "volume_delta":
+            delta = int(value) if value is not None else 0
+            await self._adjust_volume(delta)
+        elif act == "set_proactive":
+            await self._set_proactive_enabled(bool(value), speak=True)
+        elif act == "set_odonato_direct":
+            enabled = bool(value)
+            if hasattr(self.orchestrator, "prefer_remote_when_online"):
+                self.orchestrator.prefer_remote_when_online = enabled
+            await self._update_display(
+                self._last_display_mode,
+                f"Odonato directo {'activado' if enabled else 'desactivado'}",
+            )
+        elif act == "feedback":
+            reward = 1 if int(value or 0) >= 0 else -1
+            await self._handle_feedback_tap(reward)
+        elif act == "stop_tts":
+            if self.voice is not None and hasattr(self.voice, "tts") and hasattr(self.voice.tts, "cancel"):
+                await self.voice.tts.cancel()
+            await self._update_display(DisplayMode.IDLE, "Voz detenida")
+        elif act == "shutdown":
+            if bool(value):
+                logger.warning("Apagado solicitado desde panel kiosko")
+                await self._update_display(DisplayMode.ALERT, "Apagando el sistema...")
+                await self._execute_poweroff()
+        else:
+            raise ValueError(f"Acción kiosko desconocida: {action}")
+        return {"ok": True, "action": act, "kiosk": self.kiosk_state()}
+
+    def list_vision_photos(self) -> list[str]:
+        """Lista los nombres de archivo de las capturas visuales ordenadas de más reciente a más antigua."""
+        if not self._vision_dir.exists():
+            return []
+        files = sorted(self._vision_dir.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+        return [p.name for p in files]
+
+    def get_vision_photo_path(self, filename: str) -> Optional[Path]:
+        """Valida el nombre de archivo (sin path traversal) y devuelve su ruta si existe."""
+        if not filename or Path(filename).name != filename or not filename.endswith(".jpg"):
+            return None
+        candidate = (self._vision_dir / filename).resolve()
+        try:
+            base = self._vision_dir.resolve()
+            if candidate.parent != base or not candidate.is_file():
+                return None
+        except OSError:
+            return None
+        return candidate

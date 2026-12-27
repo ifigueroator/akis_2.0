@@ -20,3 +20,70 @@ def test_http_api_health_and_token_protection() -> None:
     assert r_ok.json()["version"] == "2.0.0"
     assert r_ok.json()["robotics_enabled"] is False
 
+
+def test_kiosk_ui_action_and_photos(tmp_path) -> None:
+    async def fake_health() -> dict:
+        return {"status": "healthy", "components": {}}
+
+    actions_called = []
+
+    async def fake_action(action: str, value) -> dict:
+        actions_called.append((action, value))
+        if action == "bad_action":
+            raise ValueError("Acción desconocida")
+        return {"ok": True, "action": action, "kiosk": {"proactive_enabled": bool(value)}}
+
+    photo = tmp_path / "vision_20261226_010203.jpg"
+    photo.write_bytes(b"\xff\xd8\xff\xe0testjpeg")
+
+    def fake_photo_path(name: str):
+        if name != photo.name:
+            return None
+        return photo
+
+    app = create_akis_http_app(
+        health_eval_fn=fake_health,
+        api_token="secret-123",
+        kiosk_state_fn=lambda: {"mode": "EN ESPERA", "volume_percent": 60},
+        kiosk_action_fn=fake_action,
+        photos_list_fn=lambda: [photo.name],
+        photo_path_fn=fake_photo_path,
+    )
+    client = TestClient(app)
+
+    r_kiosk = client.get("/kiosk")
+    assert r_kiosk.status_code == 200
+    assert "AKIS 2.0" in r_kiosk.text
+    assert "secret-123" not in r_kiosk.text
+
+    r_status = client.get("/akis/status", headers={"x-akis-token": "secret-123"})
+    assert r_status.status_code == 200
+    assert r_status.json()["kiosk"]["volume_percent"] == 60
+
+    assert client.post("/akis/action", json={"action": "set_proactive", "value": True}).status_code == 401
+    r_act = client.post(
+        "/akis/action",
+        headers={"x-akis-token": "secret-123"},
+        json={"action": "set_proactive", "value": True},
+    )
+    assert r_act.status_code == 200
+    assert actions_called == [("set_proactive", True)]
+
+    r_bad = client.post(
+        "/akis/action",
+        headers={"x-akis-token": "secret-123"},
+        json={"action": "bad_action"},
+    )
+    assert r_bad.status_code == 400
+
+    assert client.get("/akis/photos").status_code == 401
+    r_photos = client.get("/akis/photos", headers={"x-akis-token": "secret-123"})
+    assert r_photos.status_code == 200
+    assert r_photos.json() == {"photos": [photo.name]}
+
+    r_img = client.get(f"/akis/photos/{photo.name}?token=secret-123")
+    assert r_img.status_code == 200
+    assert r_img.content.startswith(b"\xff\xd8\xff")
+
+    assert client.get("/akis/photos/..%2F..%2Fetc%2Fpasswd?token=secret-123").status_code == 404
+
