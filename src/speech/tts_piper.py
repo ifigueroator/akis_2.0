@@ -277,7 +277,7 @@ class PiperTTS:
                     try:
                         stdin_pipe.write(raw_audio)
                         await asyncio.wait_for(stdin_pipe.drain(), timeout=play_timeout)
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError, OSError):
                         pass
                     finally:
                         try:

@@ -60,7 +60,7 @@ class RemoteOdonatoLLMClient:
 
     async def start(self) -> None:
         if self._http is None:
-            self._http = httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout_s)
+            self._http = httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout_s, trust_env=False)
 
     async def stop(self) -> None:
         if self._http is not None:
@@ -126,6 +126,7 @@ class RemoteTaskManager:
         self.max_active_tasks = max_active_tasks
         self._tasks: Dict[str, asyncio.Task[None]] = {}
         self.records: Dict[str, RemoteTaskRecord] = {}
+        self.max_completed_records = 64
 
     def pending_records(
         self,
@@ -149,6 +150,9 @@ class RemoteTaskManager:
         if active >= self.max_active_tasks:
             raise DependencyUnavailableError("Demasiadas consultas remotas activas", dependency="remote_task_manager")
 
+        finished = [tid for tid, rec in self.records.items() if rec.state != RemoteTaskState.PENDING and tid not in self._tasks]
+        for tid in finished[:max(0, len(finished) - self.max_completed_records + 1)]:
+            self.records.pop(tid, None)
         task_id = uuid4().hex[:10]
         rec = RemoteTaskRecord(
             task_id=task_id,
@@ -158,7 +162,19 @@ class RemoteTaskManager:
         )
         self.records[task_id] = rec
         self._tasks[task_id] = asyncio.create_task(self._run_task(task_id, request), name=f"akis-remote-{task_id}")
+        self._tasks[task_id].add_done_callback(lambda task: self._task_done(task_id, task))
         return task_id
+
+    def _task_done(self, task_id: str, task: asyncio.Task) -> None:
+        self._tasks.pop(task_id, None)
+        if not task.cancelled():
+            task.exception()  # Consume excepciones de publicación.
+
+    async def wait_result(self, task_id: str) -> Optional[RemoteTaskRecord]:
+        task = self._tasks.get(task_id)
+        if task:
+            await asyncio.shield(task)
+        return self.records.get(task_id)
 
     async def cancel(self, task_id: str) -> bool:
         task = self._tasks.get(task_id)
@@ -166,12 +182,17 @@ class RemoteTaskManager:
             task.cancel()
             rec = self.records[task_id]
             rec.state = RemoteTaskState.CANCELLED
+            await asyncio.gather(task, return_exceptions=True)
             return True
         return False
 
     async def cancel_all(self) -> None:
-        for tid in list(self._tasks.keys()):
-            await self.cancel(tid)
+        tasks = list(self._tasks.items())
+        for tid, task in tasks:
+            if not task.done():
+                self.records[tid].state = RemoteTaskState.CANCELLED
+                task.cancel()
+        await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
 
     async def _run_task(self, task_id: str, request: AIRequest) -> None:
         rec = self.records[task_id]
