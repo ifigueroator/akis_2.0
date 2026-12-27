@@ -204,35 +204,6 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
         rt.supervisor.register(touch)
         rt.health.register("touch", touch.health_check)
 
-        touch_backend = (
-            XPT2046SpiBackend(
-                spi_bus=cfg.akis_touch_spi_bus,
-                spi_device=cfg.akis_touch_spi_device,
-                spi_speed_hz=cfg.akis_touch_spi_speed_hz,
-                gpio_chip=cfg.akis_touch_gpio_chip,
-                irq_pin=cfg.akis_touch_irq_pin,
-                width=cfg.akis_display_width,
-                height=cfg.akis_display_height,
-                swap_xy=cfg.akis_touch_swap_xy,
-                invert_x=cfg.akis_touch_invert_x,
-                invert_y=cfg.akis_touch_invert_y,
-            )
-            if (cfg.akis_env == "production" and cfg.akis_touch_enabled)
-            else NullTouchBackend()
-        )
-
-        async def _publish_touch_tap(pt: TouchPoint) -> None:
-            await rt.bus.publish(
-                Event(
-                    topic="TOUCH_TAP",
-                    payload={"x": pt.x, "y": pt.y, "raw_x": pt.raw_x, "raw_y": pt.raw_y}
-                )
-            )
-
-        touch = TouchService(backend=touch_backend, on_tap=_publish_touch_tap)
-        rt.supervisor.register(touch)
-        rt.health.register("touch", touch.health_check)
-
         local_ollama = LocalOllamaClient(
             base_url=cfg.akis_local_ollama_url,
             model=cfg.akis_local_llm_model,
