@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS response_feedback (
     response_text TEXT NOT NULL,
     source TEXT NOT NULL,
     reward INTEGER NOT NULL,
+    image_path TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 """
@@ -742,15 +743,16 @@ class AkisCacheDB:
         response_text: str,
         source: str,
         reward: int,
+        image_path: str = "",
     ) -> None:
         conn = self._require_conn()
         now_iso = datetime.now(timezone.utc).isoformat()
         await conn.execute(
             """
-            INSERT INTO response_feedback (user_id, query_text, response_text, source, reward, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO response_feedback (user_id, query_text, response_text, source, reward, image_path, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (user_id, query_text[:300], response_text[:500], source or "local", 1 if reward > 0 else -1, now_iso),
+            (user_id, query_text[:300], response_text[:500], source or "local", 1 if reward > 0 else -1, image_path[:300], now_iso),
         )
 
     @cache_operation()
@@ -785,7 +787,7 @@ class AkisCacheDB:
         if user_id:
             cur2 = await conn.execute(
                 """
-                SELECT query_text, response_text, source, reward
+                SELECT query_text, response_text, source, reward, image_path
                 FROM response_feedback
                 WHERE user_id = ?
                 ORDER BY id DESC
@@ -796,7 +798,7 @@ class AkisCacheDB:
         else:
             cur2 = await conn.execute(
                 """
-                SELECT query_text, response_text, source, reward
+                SELECT query_text, response_text, source, reward, image_path
                 FROM response_feedback
                 ORDER BY id DESC
                 LIMIT ?
@@ -809,6 +811,7 @@ class AkisCacheDB:
                 "response": r["response_text"],
                 "source": r["source"],
                 "reward": int(r["reward"]),
+                "image_path": str(r["image_path"] or ""),
             }
             for r in await cur2.fetchall()
         ]

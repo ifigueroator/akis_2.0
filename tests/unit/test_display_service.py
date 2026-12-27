@@ -185,3 +185,42 @@ async def test_rl_feedback_persistence_and_display_source(tmp_path) -> None:
     assert hit_test_touch_button(40, 140) == "thumb_up"
     assert hit_test_touch_button(430, 140) == "thumb_down"
     await cache.close()
+
+
+async def test_vision_mode_gallery_render_and_image_feedback(tmp_path) -> None:
+    from PIL import Image
+    img_file = tmp_path / "sample.jpg"
+    Image.new("RGB", (320, 240), color=(40, 120, 200)).save(img_file, format="JPEG")
+
+    renderer = AccessibleUIRenderer(480, 320)
+    raw_vis = renderer.render_rgb888(DisplayState(mode=DisplayMode.VISION, subtitle="Analizando imagen..."))
+    raw_gal = renderer.render_rgb888(
+        DisplayState(
+            mode=DisplayMode.GALLERY,
+            gallery_image_path=str(img_file),
+            gallery_index=0,
+            gallery_total=1,
+        )
+    )
+    assert len(raw_vis) == 480 * 320 * 3
+    assert len(raw_gal) == 480 * 320 * 3
+
+    assert hit_test_touch_button(50, 64, mode=DisplayMode.IDLE) == "photos"
+    assert hit_test_touch_button(60, 280, mode=DisplayMode.GALLERY) == "gallery_prev"
+    assert hit_test_touch_button(180, 280, mode=DisplayMode.GALLERY) == "gallery_delete"
+    assert hit_test_touch_button(300, 280, mode=DisplayMode.GALLERY) == "gallery_next"
+    assert hit_test_touch_button(420, 280, mode=DisplayMode.GALLERY) == "gallery_close"
+
+    cache = AkisCacheDB(tmp_path / "rl_img.db")
+    await cache.initialize()
+    await cache.save_response_feedback(
+        user_id="u1",
+        query_text="¿Qué tengo en la mano?",
+        response_text="Un teléfono celular",
+        source="odonato",
+        reward=1,
+        image_path=str(img_file),
+    )
+    summary = await cache.get_feedback_summary(user_id="u1")
+    assert summary["recent"][0]["image_path"] == str(img_file)
+    await cache.close()

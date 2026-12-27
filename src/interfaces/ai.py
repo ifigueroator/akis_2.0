@@ -1,7 +1,7 @@
 """Contratos de IA local y remota (Fases 6 y 8)."""
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Protocol
+from typing import Dict, List, Optional, Protocol, Tuple
 
 
 @dataclass(frozen=True)
@@ -11,6 +11,7 @@ class AIRequest:
     person_id: Optional[str] = None
     correlation_id: str = ""
     metadata: Dict[str, str] = field(default_factory=dict)
+    images: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

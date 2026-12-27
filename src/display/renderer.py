@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, Tuple
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from src.interfaces.display import TOUCH_BUTTONS, DisplayMode, DisplayState
+from src.interfaces.display import GALLERY_BUTTONS, TOUCH_BUTTONS, DisplayMode, DisplayState
 
 # (label, ring_color_left, ring_color_right, glow_tint)
 _MODE_THEMES: Dict[DisplayMode, Tuple[str, Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]] = {
@@ -12,6 +12,8 @@ _MODE_THEMES: Dict[DisplayMode, Tuple[str, Tuple[int, int, int], Tuple[int, int,
     DisplayMode.LISTENING: ("ESCUCHANDO...", (45, 245, 210), (56, 165, 255), (14, 68, 78)),
     DisplayMode.THINKING: ("PENSANDO...", (129, 140, 248), (56, 189, 248), (28, 38, 86)),
     DisplayMode.SPEAKING: ("HABLANDO", (56, 225, 255), (34, 211, 238), (14, 62, 84)),
+    DisplayMode.VISION: ("ANALIZANDO...", (168, 85, 247), (56, 225, 255), (56, 24, 92)),
+    DisplayMode.GALLERY: ("FOTOS", (56, 189, 248), (99, 102, 241), (16, 48, 72)),
     DisplayMode.ALERT: ("ATENCIÓN", (248, 113, 113), (251, 146, 60), (88, 22, 24)),
     DisplayMode.OFFLINE: ("MODO LOCAL", (251, 191, 36), (245, 158, 11), (68, 50, 16)),
 }
@@ -161,7 +163,40 @@ class AccessibleUIRenderer:
             draw.rounded_rectangle([(cx - 3, cy), (cx + 4, cy + 13)], radius=2, fill=col)
             draw.rectangle([(cx - 14, cy - 11), (cx - 10, cy + 1)], fill=col)
 
+    def _render_gallery(self, state: DisplayState) -> bytes:
+        img = Image.new("RGB", (self.width, self.height), color=(8, 14, 22))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([(0, 0), (self.width, 38)], fill=(12, 20, 30))
+        counter = f"FOTOS GUARDADAS ({state.gallery_index + 1}/{state.gallery_total})" if state.gallery_total > 0 else "SIN FOTOS GUARDADAS"
+        draw.text((16, 10), counter, fill=(226, 242, 255), font=self._font_btn)
+
+        if state.gallery_image_path and Path(state.gallery_image_path).exists():
+            try:
+                pic = Image.open(state.gallery_image_path).convert("RGB")
+                pic.thumbnail((460, 208), Image.Resampling.BILINEAR)
+                px = (self.width - pic.width) // 2
+                py = 42 + (208 - pic.height) // 2
+                img.paste(pic, (px, py))
+            except Exception:
+                self._draw_centered_text(draw, (20, 80, self.width - 20, 210), "Error al abrir imagen", self._font_md, (248, 113, 113))
+        else:
+            self._draw_centered_text(draw, (20, 80, self.width - 20, 210), "No hay imágenes capturadas aún", self._font_md, (148, 163, 184))
+
+        draw.rectangle([(0, 250), (self.width, self.height)], fill=(12, 20, 30))
+        for btn in GALLERY_BUTTONS:
+            if btn.id == "gallery_delete":
+                fill, outline = (140, 34, 42), (248, 113, 113)
+            elif btn.id == "gallery_close":
+                fill, outline = (20, 74, 96), (56, 225, 255)
+            else:
+                fill, outline = (24, 38, 52), (68, 96, 124)
+            draw.rounded_rectangle([(btn.x1, btn.y1), (btn.x2, btn.y2)], radius=9, fill=fill, outline=outline, width=1)
+            self._draw_centered_text(draw, (btn.x1, btn.y1, btn.x2, btn.y2), btn.label, self._font_btn, (255, 255, 255))
+        return img.tobytes()
+
     def render_rgb888(self, state: DisplayState) -> bytes:
+        if state.mode == DisplayMode.GALLERY:
+            return self._render_gallery(state)
         mode_label = _MODE_THEMES.get(state.mode, (state.mode.value.upper(),))[0]
         img = self._bases.get(state.mode, self._bases[DisplayMode.IDLE]).copy()
         draw = ImageDraw.Draw(img)
@@ -203,8 +238,8 @@ class AccessibleUIRenderer:
 
         # Pastilla de consultas pendientes en Odonato (si hay)
         if state.pending_queries > 0:
-            draw.rounded_rectangle([(12, 46), (174, 70)], radius=10, fill=(145, 86, 16), outline=(255, 210, 110), width=1)
-            draw.text((22, 51), f"Odonato: {state.pending_queries} en curso", fill=(255, 255, 255), font=self._font_xs)
+            draw.rounded_rectangle([(112, 48), (274, 74)], radius=10, fill=(145, 86, 16), outline=(255, 210, 110), width=1)
+            draw.text((122, 53), f"Odonato: {state.pending_queries} en curso", fill=(255, 255, 255), font=self._font_xs)
 
         # Pastilla central de subtítulo (con ícono de ondas)
         if state.subtitle:
@@ -219,7 +254,10 @@ class AccessibleUIRenderer:
 
         # Botones táctiles (dedo arriba/abajo laterales + barra inferior)
         for btn in TOUCH_BUTTONS:
-            if btn.id == "proactive_toggle":
+            if btn.id == "photos":
+                draw.rounded_rectangle([(btn.x1, btn.y1), (btn.x2, btn.y2)], radius=10, fill=(20, 34, 48), outline=(72, 130, 175), width=1)
+                self._draw_centered_text(draw, (btn.x1, btn.y1, btn.x2, btn.y2), btn.label, self._font_xs, (190, 232, 255))
+            elif btn.id == "proactive_toggle":
                 if state.proactive_enabled:
                     fill = (14, 62, 56)
                     outline = (45, 212, 191)

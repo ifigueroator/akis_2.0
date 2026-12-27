@@ -1,3 +1,4 @@
+from pathlib import Path
 """Coordinador interactivo en vivo: voz, visión NPU, biometría, conversación y pantalla."""
 
 import asyncio
@@ -46,6 +47,10 @@ _PROACTIVE_ON_RE = re.compile(
 )
 _PROACTIVE_OFF_RE = re.compile(
     r"\b(?:desactiva|apaga|deshabilita|quita)\s+(?:el\s+)?modo\s+proactivo\b",
+    re.IGNORECASE,
+)
+_VISION_QUERY_RE = re.compile(
+    r"(?:qu[eé]\s+(?:tengo\s+en\s+(?:la|mi|las|mis)\s+manos?|ves(?:\s+frente)?|objeto|es\s+esto|te\s+(?:muestro|estoy\s+mostrando)|dice\s+(?:este|el)\s+(?:papel|texto|frasco|cartel))|mira\s+frente\s+a\s+ti|describe\s+lo\s+que\s+ves|lee\s+(?:este|el)\s+(?:papel|texto))",
     re.IGNORECASE,
 )
 _VERIFY_ID_RE = re.compile(
@@ -132,6 +137,10 @@ class AkisInteractiveCoordinator:
         self._last_turn_query: str = ""
         self._last_turn_reply: str = ""
         self._last_turn_user_id: Optional[str] = None
+        self._last_turn_image_path: str = ""
+        self._gallery_files: List[str] = []
+        self._gallery_idx: int = 0
+        self._vision_dir = Path("data/vision_captures")
 
         self.bus.subscribe("VOICE_LISTENING", self._on_voice_listening)
         self.bus.subscribe("VOICE_UTTERANCE_CAPTURED", self._on_utterance_captured)
@@ -352,6 +361,42 @@ class AkisInteractiveCoordinator:
                 task_id = None
                 if speak and self.voice is not None:
                     await self._speak_sentences(reply)
+            elif use_live_camera_session and _VISION_QUERY_RE.search(clean_q):
+                await self._update_display(DisplayMode.VISION, "Analizando imagen...")
+                cap = await self._capture_and_save_vision_frame()
+                if cap is None:
+                    reply = "No pude capturar una imagen de la cámara en este momento."
+                    source = "local"
+                    self._last_turn_image_path = ""
+                else:
+                    img_path, img_b64 = cap
+                    self._last_turn_image_path = img_path
+                    remote_ai = getattr(self.orchestrator.remote_tasks, "remote_ai", None)
+                    if self.orchestrator.is_odonato_online_fn() and remote_ai is not None:
+                        try:
+                            from src.interfaces.ai import AIRequest
+                            vreq = AIRequest(
+                                prompt=(
+                                    f"El usuario pregunta frente a la cámara: '{clean_q}'. "
+                                    "Describe con claridad y en español breve (máximo 2 o 3 frases) lo que ves en la imagen."
+                                ),
+                                system_prompt="Eres AKIS, un asistente visual amable. Describe únicamente lo que ves en la foto sin inventar.",
+                                person_id=sess.person_id if sess else None,
+                                images=(img_b64,),
+                            )
+                            vresp = await asyncio.wait_for(remote_ai.generate(vreq), timeout=20.0)
+                            reply = (vresp.text or "").strip() or "No logré distinguir con claridad qué hay en la imagen."
+                            source = "odonato"
+                        except Exception as exc:
+                            logger.warning(f"Error en visión Odonato: {exc}")
+                            reply = "Tomé la foto, pero Odonato no pudo analizarla en este momento."
+                            source = "local"
+                    else:
+                        reply = "Tomé la foto y la guardé, pero necesito conexión con Odonato para analizar imágenes."
+                        source = "local"
+                task_id = None
+                if speak and self.voice is not None:
+                    await self._speak_sentences(reply)
             elif _REMINDER_READ_RE.search(text):
                 if sess is None or not sess.person_id or sess.state not in (IdentityState.KNOWN, IdentityState.AUTHENTICATED):
                     reply = "Para leer tus recordatorios personales necesito reconocerte primero frente a la cámara."
@@ -449,6 +494,8 @@ class AkisInteractiveCoordinator:
                 source = result.source
                 task_id = result.remote_task_id
 
+            if not (use_live_camera_session and _VISION_QUERY_RE.search(clean_q)):
+                self._last_turn_image_path = ""
             self._last_response_source = source
             self._last_feedback_state = ""
             self._last_turn_query = clean_q
@@ -674,6 +721,13 @@ class AkisInteractiveCoordinator:
                 response_source=self._last_response_source,
                 feedback_state=self._last_feedback_state,
                 proactive_enabled=self.proactive.enabled,
+                gallery_image_path=(
+                    self._gallery_files[self._gallery_idx]
+                    if (self._gallery_files and 0 <= self._gallery_idx < len(self._gallery_files))
+                    else None
+                ),
+                gallery_index=self._gallery_idx,
+                gallery_total=len(self._gallery_files),
             )
         )
 
@@ -739,7 +793,7 @@ class AkisInteractiveCoordinator:
     async def _on_touch_tap(self, event: Event) -> None:
         x = int(event.payload.get("x", -1))
         y = int(event.payload.get("y", -1))
-        btn_id = hit_test_touch_button(x, y)
+        btn_id = hit_test_touch_button(x, y, mode=self._last_display_mode)
         if btn_id == "vol_down":
             await self._adjust_volume(-10)
         elif btn_id == "vol_up":
@@ -752,6 +806,16 @@ class AkisInteractiveCoordinator:
             await self._handle_feedback_tap(-1)
         elif btn_id == "proactive_toggle":
             await self._set_proactive_enabled(not self.proactive.enabled, speak=True)
+        elif btn_id == "photos":
+            await self._open_gallery()
+        elif btn_id == "gallery_prev":
+            await self._step_gallery(-1)
+        elif btn_id == "gallery_next":
+            await self._step_gallery(1)
+        elif btn_id == "gallery_delete":
+            await self._delete_current_gallery_photo()
+        elif btn_id == "gallery_close":
+            await self._update_display(DisplayMode.IDLE, "Listo para conversar")
 
     async def _adjust_volume(self, delta: int) -> None:
         new_vol = max(0, min(100, self._volume_percent + delta))
@@ -854,6 +918,7 @@ class AkisInteractiveCoordinator:
                 response_text=self._last_turn_reply,
                 source=src,
                 reward=reward,
+                image_path=self._last_turn_image_path,
             )
         except Exception as exc:
             logger.warning(f"No se pudo guardar feedback RL: {exc}")
@@ -884,7 +949,77 @@ class AkisInteractiveCoordinator:
                         return
                 except Exception as exc:
                     logger.warning(f"Error mejorando respuesta con Odonato: {exc}")
-        await self._update_display(self._last_display_mode, "Anotado, mejoraré esa respuesta.")
+        if self._last_turn_image_path:
+            await self._update_display(self._last_display_mode, "Anotado sobre esa foto. Revisa encuadre.")
+        else:
+            await self._update_display(self._last_display_mode, "Anotado, mejoraré esa respuesta.")
+
+    async def _capture_and_save_vision_frame(self) -> Optional[tuple[str, str]]:
+        if not self.camera:
+            return None
+        frame = await self.camera.get_latest_frame()
+        if frame is None or not frame.data:
+            return None
+
+        def _save_jpeg() -> tuple[str, str]:
+            import base64
+            import io
+            import os
+            from datetime import datetime
+            from PIL import Image
+
+            self._vision_dir.mkdir(parents=True, exist_ok=True)
+            img = Image.frombytes("RGB", (frame.width, frame.height), frame.data)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            jpeg_bytes = buf.getvalue()
+            fname = f"cap_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:19]}.jpg"
+            out_path = self._vision_dir / fname
+            out_path.write_bytes(jpeg_bytes)
+            try:
+                os.chmod(out_path, 0o600)
+            except OSError:
+                pass
+            existing = sorted(self._vision_dir.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in existing[15:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+            return str(out_path), base64.b64encode(jpeg_bytes).decode("ascii")
+
+        try:
+            return await asyncio.to_thread(_save_jpeg)
+        except Exception as exc:
+            logger.warning(f"Error guardando captura visual: {exc}")
+            return None
+
+    async def _open_gallery(self) -> None:
+        if self._vision_dir.exists():
+            files = sorted(self._vision_dir.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+            self._gallery_files = [str(p) for p in files]
+        else:
+            self._gallery_files = []
+        self._gallery_idx = 0
+        await self._update_display(DisplayMode.GALLERY, "")
+
+    async def _step_gallery(self, delta: int) -> None:
+        if not self._gallery_files:
+            await self._update_display(DisplayMode.GALLERY, "")
+            return
+        self._gallery_idx = (self._gallery_idx + delta) % len(self._gallery_files)
+        await self._update_display(DisplayMode.GALLERY, "")
+
+    async def _delete_current_gallery_photo(self) -> None:
+        if self._gallery_files and 0 <= self._gallery_idx < len(self._gallery_files):
+            target = Path(self._gallery_files.pop(self._gallery_idx))
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if self._gallery_idx >= len(self._gallery_files):
+                self._gallery_idx = max(0, len(self._gallery_files) - 1)
+        await self._update_display(DisplayMode.GALLERY, "")
 
     async def _handle_power_tap(self) -> None:
         now = time.monotonic()

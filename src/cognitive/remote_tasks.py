@@ -77,7 +77,10 @@ class RemoteOdonatoLLMClient:
         messages = []
         if request.system_prompt:
             messages.append({"role": "system", "content": request.system_prompt})
-        messages.append({"role": "user", "content": request.prompt})
+        user_msg: dict = {"role": "user", "content": request.prompt}
+        if request.images:
+            user_msg["images"] = list(request.images)
+        messages.append(user_msg)
 
         t0 = time.perf_counter()
         try:
