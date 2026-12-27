@@ -37,15 +37,15 @@ KIOSK_HTML = r"""<!DOCTYPE html>
     background: radial-gradient(circle at 25% 20%, #102436 0%, var(--bg) 70%);
     color: var(--text);
     font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    height: 100%; overflow: hidden;
+    min-height: 100%; overflow-y: auto;
     user-select: none;
   }
   .app {
     display: grid;
-    grid-template-rows: 60px 1fr 78px;
-    height: 100vh;
-    padding: 12px 16px;
-    gap: 12px;
+    grid-template-rows: 54px minmax(0, 1fr) 68px;
+    min-height: 100dvh;
+    padding: 10px 14px;
+    gap: 10px;
   }
   header {
     display: flex; align-items: center; justify-content: space-between;
@@ -81,18 +81,27 @@ KIOSK_HTML = r"""<!DOCTYPE html>
     display: flex; flex-direction: column; min-height: 0;
   }
   .face-card {
+    position: relative;
     align-items: center; justify-content: space-between; text-align: center;
     background: radial-gradient(circle at 50% 35%, rgba(34,211,238,0.10), var(--panel) 70%);
+    gap: 8px; padding: 14px;
   }
+  .cam-preview {
+    position: absolute; top: 12px; right: 12px;
+    width: 84px; height: 63px; border-radius: 10px;
+    object-fit: cover; border: 2px solid var(--green);
+    background: #000; display: none; transform: scaleX(-1);
+  }
+  .cam-preview.active { display: block; }
   .orb-wrap {
-    position: relative; width: 148px; height: 148px;
+    position: relative; width: 92px; height: 92px;
     display: flex; align-items: center; justify-content: center;
-    margin-top: 4px;
+    margin-top: 0; flex-shrink: 0;
   }
   .orb {
-    width: 126px; height: 126px; border-radius: 50%;
-    border: 6px solid var(--cyan);
-    box-shadow: 0 0 28px rgba(34,211,238,0.45), inset 0 0 24px rgba(34,211,238,0.22);
+    width: 78px; height: 78px; border-radius: 50%;
+    border: 5px solid var(--cyan);
+    box-shadow: 0 0 24px rgba(34,211,238,0.45), inset 0 0 20px rgba(34,211,238,0.22);
     transition: all .25s ease;
   }
   .orb.listening { border-color: var(--green); box-shadow: 0 0 34px rgba(34,197,94,0.6); transform: scale(1.05); }
@@ -100,14 +109,14 @@ KIOSK_HTML = r"""<!DOCTYPE html>
   .orb.speaking { border-color: var(--purple); box-shadow: 0 0 34px rgba(168,85,247,0.6); animation: pulse .8s infinite; }
   @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.07); } }
 
-  .mode-title { font-size: 28px; font-weight: 800; letter-spacing: 1px; margin: 6px 0 2px; }
-  .user-label { font-size: 18px; color: #67e8f9; font-weight: 600; margin-bottom: 10px; }
+  .mode-title { font-size: 22px; font-weight: 800; letter-spacing: 1px; margin: 2px 0; }
+  .user-label { font-size: 16px; color: #67e8f9; font-weight: 600; margin-bottom: 4px; }
 
   .reply-box {
-    width: 100%; flex: 1; min-height: 90px;
+    width: 100%; flex: 1; min-height: 70px; max-height: 180px;
     background: var(--panel-alt); border: 1px solid var(--border);
-    border-radius: 14px; padding: 14px 16px; text-align: left;
-    overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+    border-radius: 14px; padding: 10px 14px; text-align: left;
+    overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
   }
   .reply-meta {
     display: flex; justify-content: space-between; font-size: 12px; color: var(--muted);
@@ -223,6 +232,7 @@ KIOSK_HTML = r"""<!DOCTYPE html>
 
   <main>
     <section class="card face-card">
+      <video id="tabletCamPreview" class="cam-preview" autoplay playsinline muted></video>
       <div class="orb-wrap"><div id="orb" class="orb"></div></div>
       <div>
         <div id="modeTitle" class="mode-title">EN ESPERA</div>
@@ -325,9 +335,8 @@ let tabletPcmChunks = [];
 let tabletSpeaking = false;
 let tabletSilenceSince = 0;
 let tabletSpeechStart = 0;
-const tabletVideo = document.createElement("video");
-tabletVideo.playsInline = true;
-tabletVideo.muted = true;
+let switchingPeripherals = false;
+const tabletVideo = document.getElementById("tabletCamPreview");
 const tabletCanvas = document.createElement("canvas");
 tabletCanvas.width = 640;
 tabletCanvas.height = 480;
@@ -454,9 +463,11 @@ function renderState(data) {
   const swR = document.getElementById("swRadxa");
   const swT = document.getElementById("swTablet");
   const tBtn = document.getElementById("btnTalkTablet");
-  const tMode = tabletActive || !!k.tablet_mode;
-  swR.className = "sw-opt" + (!tMode ? " active-radxa" : "");
-  swT.className = "sw-opt" + (tMode ? " active-tablet" : "");
+  if (!switchingPeripherals) {
+    const tMode = tabletActive || !!k.tablet_mode;
+    swR.className = "sw-opt" + (!tMode ? " active-radxa" : "");
+    swT.className = "sw-opt" + (tMode ? " active-tablet" : "");
+  }
   tBtn.disabled = !tabletActive;
   tBtn.style.opacity = tabletActive ? "1" : "0.45";
 }
@@ -524,10 +535,19 @@ function playBase64Wav(b64) {
   if (!b64) return;
   try {
     tabletPlayingAudio = true;
+    tabletSpeaking = false;
+    tabletPcmChunks = [];
     const audio = new Audio("data:audio/wav;base64," + b64);
-    audio.onended = () => { tabletPlayingAudio = false; };
-    audio.onerror = () => { tabletPlayingAudio = false; };
-    audio.play().catch(() => { tabletPlayingAudio = false; });
+    const done = () => {
+      setTimeout(() => {
+        tabletPlayingAudio = false;
+        tabletSpeaking = false;
+        tabletPcmChunks = [];
+      }, 600);
+    };
+    audio.onended = done;
+    audio.onerror = done;
+    audio.play().catch(done);
   } catch (e) {
     tabletPlayingAudio = false;
   }
@@ -626,8 +646,22 @@ async function sendTabletFrame() {
 }
 
 async function setPeripheralsMode(useTablet) {
-  if (useTablet === tabletActive) return;
-  await toggleTabletPeripherals();
+  if (switchingPeripherals) return;
+  switchingPeripherals = true;
+  try {
+    if (!useTablet) {
+      stopTabletPeripherals();
+      await sendAction("set_tablet_mode", false);
+      await refreshStatus();
+      return;
+    }
+    if (!tabletActive) {
+      await toggleTabletPeripherals();
+    }
+  } finally {
+    switchingPeripherals = false;
+    refreshStatus();
+  }
 }
 
 async function toggleTabletPeripherals() {
@@ -653,13 +687,19 @@ async function toggleTabletPeripherals() {
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
     });
     tabletVideo.srcObject = tabletStream;
+    tabletVideo.classList.add("active");
+    tabletVideo.onloadeddata = () => { sendTabletFrame(); };
     await tabletVideo.play();
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     tabletAudioCtx = new AudioCtx();
     const src = tabletAudioCtx.createMediaStreamSource(tabletStream);
+    const muteGain = tabletAudioCtx.createGain();
+    muteGain.gain.value = 0;
     tabletProcessor = tabletAudioCtx.createScriptProcessor(4096, 1, 1);
     tabletProcessor.onaudioprocess = (ev) => {
+      const out = ev.outputBuffer.getChannelData(0);
+      if (out) out.fill(0);
       if (!tabletActive || tabletPlayingAudio) return;
       const input = ev.inputBuffer.getChannelData(0);
       let sum = 0;
@@ -690,7 +730,8 @@ async function toggleTabletPeripherals() {
       }
     };
     src.connect(tabletProcessor);
-    tabletProcessor.connect(tabletAudioCtx.destination);
+    tabletProcessor.connect(muteGain);
+    muteGain.connect(tabletAudioCtx.destination);
 
     tabletActive = true;
     await sendAction("set_tablet_mode", true);
@@ -717,9 +758,12 @@ function stopTabletPeripherals() {
     for (const tr of tabletStream.getTracks()) tr.stop();
     tabletStream = null;
   }
+  if (tabletVideo) {
+    tabletVideo.srcObject = null;
+    tabletVideo.classList.remove("active");
+  }
   const btn = document.getElementById("btnTalkTablet");
   if (btn) { btn.textContent = "🎙️ Hablar (Tablet)"; btn.className = "btn primary"; }
-  refreshStatus();
 }
 
 function confirmShutdown() {
