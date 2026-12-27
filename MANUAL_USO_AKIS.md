@@ -31,6 +31,7 @@ Cambia de color según lo que esté haciendo:
 - **EN ESPERA:** está tranquilo, atento a que le hables.
 - **ESCUCHANDO...:** te está prestando atención.
 - **PENSANDO...:** está buscando la mejor respuesta.
+- **ANALIZANDO...:** tomó una foto con su cámara y la está observando para responderte.
 - **HABLANDO:** te está respondiendo por el parlante.
 
 ### La barra de arriba
@@ -46,8 +47,11 @@ Cambia de color según lo que esté haciendo:
   - En **`ON`:** si estás frente a la cámara en silencio un rato, AKIS puede saludarte o hacerte una pregunta amable para conversar.
   - En **`OFF`:** AKIS se queda tranquilo y **solo** habla cuando tú le preguntas algo.
 - **`BIEN` (izquierda) y `MAL` (derecha):**
-  - Si te gustó su respuesta, toca **`BIEN`** (👍).
+  - Si te gustó su respuesta (o acertó al describir una foto), toca **`BIEN`** (👍).
   - Si respondió algo equivocado o poco claro, toca **`MAL`** (👎). Así AKIS aprende tus gustos y, si puede, busca una respuesta mejor de inmediato.
+- **`FOTOS` (arriba a la izquierda):**
+  - Abre el visor para ver las últimas fotos que AKIS tomó cuando le preguntaste qué veía (guarda hasta 15 fotos recientes en el equipo).
+  - Dentro del visor tienes 4 botones abajo: **`< ANT`** (foto anterior), **`BORRAR`** (elimina la foto actual), **`SIG >`** (foto siguiente) y **`VOLVER`** (regresa a la pantalla principal).
 
 ---
 
@@ -83,6 +87,10 @@ Si le pides guardar un recuerdo o revisar conversaciones pasadas, **mira de fren
   - *"Robot, ¿qué hablamos ayer?"*
 - **Recordatorios:**
   - *"Robot, ¿tengo algún recordatorio?"*
+- **Mostrar objetos o textos frente a la cámara:**
+  - *"Robot, ¿qué tengo en la mano?"*
+  - *"Robot, ¿qué ves frente a ti?"*
+  - *"Robot, ¿qué dice este papel?"*
 - **Charla y consultas generales:**
   - *"Robot, dime tres ideas fáciles para cocinar hoy."*
   - *"Robot, explícame por qué el cielo es azul en tres líneas."*
