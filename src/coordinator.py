@@ -97,6 +97,10 @@ class AkisInteractiveCoordinator:
         self.orchestrator = orchestrator
         self.display = display
         self.sessions = sessions
+        self.tablet_sessions = IdentitySessionManager(
+            cache,
+            session_ttl_s=getattr(sessions, "session_ttl_s", 120),
+        )
         self.cache = cache
         self.sync_svc = sync_svc
         self.routines = routines
@@ -754,12 +758,14 @@ class AkisInteractiveCoordinator:
             effective_sub = f"Odonato: {pending_count} {label}"
         self._last_display_mode = mode
         self._last_display_subtitle = subtitle
+        remote_active = self.is_tablet_mode()
+        tft_sess = self.tablet_sessions.current_session() if remote_active else sess
         await self.display.render(
             DisplayState(
                 mode=mode,
                 title="AKIS 2.0",
                 subtitle=effective_sub,
-                user_label=sess.display_name if sess else None,
+                user_label=tft_sess.display_name if tft_sess else None,
                 odonato_online=self.sync_svc.is_online,
                 pending_queries=pending_count,
                 bt_speaker_connected=self._bt_connected,
@@ -772,7 +778,7 @@ class AkisInteractiveCoordinator:
                 response_source=self._last_response_source,
                 feedback_state=self._last_feedback_state,
                 proactive_enabled=self.proactive.enabled,
-                remote_in_use=self.is_tablet_mode(),
+                remote_in_use=remote_active,
                 gallery_image_path=(
                     self._gallery_files[self._gallery_idx]
                     if (self._gallery_files and 0 <= self._gallery_idx < len(self._gallery_files))
@@ -1256,8 +1262,12 @@ class AkisInteractiveCoordinator:
             DisplayMode.GALLERY: "GALERÍA",
             DisplayMode.OFFLINE: "SIN CONEXIÓN",
         }
-        sess = self.sessions.current_session()
-        user_label = f"Hola, {sess.display_name}" if (sess and sess.display_name) else "Hola"
+        t_mode = self.is_tablet_mode()
+        t_sess = self.tablet_sessions.current_session() if t_mode else None
+        if t_mode:
+            user_label = f"Hola, {t_sess.display_name}" if (t_sess and t_sess.display_name) else "Hola"
+        else:
+            user_label = "Modo Radxa (Cámara Tablet apagada)"
         return {
             "mode": mode_labels.get(self._last_display_mode, str(self._last_display_mode.value).upper()),
             "subtitle": self._last_display_subtitle,
@@ -1275,13 +1285,14 @@ class AkisInteractiveCoordinator:
             "proactive_enabled": self.proactive.enabled,
             "odonato_direct_enabled": bool(getattr(self.orchestrator, "prefer_remote_when_online", False)),
             "odonato_online": self.sync_svc.is_online,
-            "tablet_mode": self.is_tablet_mode(),
+            "tablet_mode": t_mode,
         }
 
     def is_tablet_mode(self) -> bool:
         """Indica si los periféricos activos son los de la tablet (con auto-retorno tras 20s sin señal)."""
         if self._tablet_mode and (time.monotonic() - self._tablet_last_seen) > 20.0:
             self._tablet_mode = False
+            self.tablet_sessions.clear()
             if self.voice is not None and hasattr(self.voice, "remote_peripherals_active"):
                 self.voice.remote_peripherals_active = False
             logger.info("Modo periféricos Tablet expirado por inactividad; volviendo a Radxa")
@@ -1289,9 +1300,10 @@ class AkisInteractiveCoordinator:
 
     async def set_tablet_mode(self, enabled: bool) -> None:
         self._tablet_mode = bool(enabled)
+        self.tablet_sessions.clear()
+        self._tablet_no_face_streak = 0
         if self._tablet_mode:
             self._tablet_last_seen = time.monotonic()
-            self._tablet_no_face_streak = 0
         if self.voice is not None and hasattr(self.voice, "remote_peripherals_active"):
             self.voice.remote_peripherals_active = self._tablet_mode
         msg = "Periféricos: Tablet activa" if self._tablet_mode else "Periféricos: Radxa activa"
@@ -1334,7 +1346,7 @@ class AkisInteractiveCoordinator:
             await self.set_tablet_mode(True)
 
         if self._turn_lock.locked() or not self.detector or not self.detector.is_ready:
-            sess = self.sessions.current_session()
+            sess = self.tablet_sessions.current_session()
             return {
                 "ok": True,
                 "user_label": f"Hola, {sess.display_name}" if (sess and sess.display_name) else "Hola",
@@ -1353,13 +1365,13 @@ class AkisInteractiveCoordinator:
         dets = await asyncio.to_thread(self.detector.detect, rgb_bytes, width, height)
         if not dets or dets[0].confidence < 0.70:
             logger.info(f"Visión tablet: sin rostro válido (dets={len(dets)}, conf={dets[0].confidence if dets else 0:.2f})")
-            if self.sessions.current_session() is not None:
+            if self.tablet_sessions.current_session() is not None:
                 self._tablet_no_face_streak += 1
                 if self._tablet_no_face_streak >= 5:
                     self._tablet_no_face_streak = 0
-                    self.sessions.clear()
+                    self.tablet_sessions.clear()
                     await self._update_display(DisplayMode.IDLE, "Listo para conversar")
-            sess = self.sessions.current_session()
+            sess = self.tablet_sessions.current_session()
             return {
                 "ok": True,
                 "recognized": False,
@@ -1380,19 +1392,19 @@ class AkisInteractiveCoordinator:
             else:
                 gallery = await self.cache.load_active_gallery()
                 decision = self.matcher.identify(emb, gallery, quality_ok=True, liveness_verified=True)
-                prev_sess = self.sessions.current_session()
+                prev_sess = self.tablet_sessions.current_session()
                 if decision.state == IdentityState.KNOWN:
                     if prev_sess is None or prev_sess.person_id != decision.person_id:
-                        sess = await self.sessions.apply_decision(decision)
+                        sess = await self.tablet_sessions.apply_decision(decision)
                         if sess:
                             logger.info(f"Usuario reconocido (cámara tablet): {sess.display_name} (score={decision.score})")
                             await self._update_display(DisplayMode.IDLE, f"Hola {sess.display_name}")
                     else:
-                        self.sessions.refresh_current()
+                        self.tablet_sessions.refresh_current()
                 else:
                     logger.info(f"Visión tablet: sin coincidencia ({decision.state.value}, score={decision.score})")
 
-        sess = self.sessions.current_session()
+        sess = self.tablet_sessions.current_session()
         return {
             "ok": True,
             "recognized": bool(sess and sess.display_name),
@@ -1414,7 +1426,13 @@ class AkisInteractiveCoordinator:
         if not text:
             return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
 
-        result = await self.handle_user_text(text, speak=False)
+        t_sess = self.tablet_sessions.refresh_current()
+        result = await self.handle_user_text(
+            text,
+            speak=False,
+            use_live_camera_session=False,
+            session_override=t_sess,
+        )
         reply = (result.get("reply") or "").strip()
         tid = result.get("remote_task_id")
         if tid and hasattr(self.orchestrator, "remote_tasks"):

@@ -354,11 +354,16 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
                 state=IdentityState.UNKNOWN,
                 expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
             )
+            chat_sess = (
+                coordinator.tablet_sessions.refresh_current()
+                if coordinator.is_tablet_mode()
+                else None
+            ) or http_guest
             result = await coordinator.handle_user_text(
                 text,
                 speak=(speak and not use_tablet_audio),
                 use_live_camera_session=False,
-                session_override=http_guest,
+                session_override=chat_sess,
             )
             tid = result.get("remote_task_id")
             if tid:
