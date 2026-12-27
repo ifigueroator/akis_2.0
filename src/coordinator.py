@@ -1358,17 +1358,18 @@ class AkisInteractiveCoordinator:
                 "user_label": f"Hola, {sess.display_name}" if (sess and sess.display_name) else "Hola",
             }
 
-        def _decode_rgb() -> tuple[bytes, int, int]:
+        def _decode_rgb() -> tuple[bytes, bytes, int, int]:
             img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
-            img = ImageOps.pad(img, (640, 480), color=(0, 0, 0))
-            return img.tobytes(), 640, 480
+            img_640 = ImageOps.pad(img, (640, 480), color=(0, 0, 0))
+            img_320 = img_640.resize((320, 320), Image.Resampling.BILINEAR)
+            return img_640.tobytes(), img_320.tobytes(), 640, 480
 
         try:
-            rgb_bytes, width, height = await asyncio.to_thread(_decode_rgb)
+            rgb_bytes, npu_bytes, width, height = await asyncio.to_thread(_decode_rgb)
         except Exception as exc:
             raise ValueError(f"Imagen JPEG inválida: {exc}")
 
-        dets = await asyncio.to_thread(self.detector.detect, rgb_bytes, width, height)
+        dets = await asyncio.to_thread(self.detector.detect, npu_bytes, width, height)
         if not dets or dets[0].confidence < 0.70:
             logger.info(f"Visión tablet: sin rostro válido (dets={len(dets)}, conf={dets[0].confidence if dets else 0:.2f})")
             if self.tablet_sessions.current_session() is not None:
