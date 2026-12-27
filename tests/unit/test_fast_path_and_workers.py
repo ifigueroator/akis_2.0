@@ -355,3 +355,13 @@ def test_date_variants_and_context_builder_include_real_datetime() -> None:
     prompt = cb.build_system_prompt(CognitiveContext(person_id="guest"))
     assert "domingo 13 de diciembre de 2026, 21:18" in prompt
 
+
+
+def test_specific_calendar_date_handles_whisper_variants_and_skips_reminders() -> None:
+    fixed = datetime(2026, 12, 22, 22, 50)
+    fp = FastPathResponder(now_fn=lambda: fixed)
+    assert fp.try_respond("robot que dia cae el 31 de diciembre de 2026") == "El 31 de diciembre de 2026 cae jueves."
+    assert fp.try_respond("y el 8 de enero de 2027 que dia cae") == "El 8 de enero de 2027 cae viernes."
+    assert fp.try_respond("robot que diaca el 8 de enero de 2027") == "El 8 de enero de 2027 cae viernes."
+    assert fp.try_respond("Pobot, qué dirá cae el 8 de enero de 2027.") == "El 8 de enero de 2027 cae viernes."
+    assert fp.try_respond("Recuerda que el 8 de enero de 2027 tengo cita médica") is None

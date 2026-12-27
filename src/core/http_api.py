@@ -29,7 +29,7 @@ def create_akis_http_app(
 
     def _verify_token(x_akis_token: Optional[str]) -> None:
         if api_token:
-            if not x_akis_token or not compare_digest(x_akis_token, api_token):
+            if not x_akis_token or not compare_digest(x_akis_token.encode("utf-8"), api_token.encode("utf-8")):
                 raise HTTPException(status_code=401, detail="Token x-akis-token inválido")
 
     @app.get("/health")
@@ -71,6 +71,8 @@ def create_akis_http_app(
         _verify_token(x_akis_token)
         if chat_handler_fn is None:
             raise HTTPException(status_code=503, detail="Orquestador conversacional no activo")
-        return await chat_handler_fn(body.text, body.speak)
+        if not body.text.strip():
+            raise HTTPException(status_code=422, detail="Texto vacío")
+        return await chat_handler_fn(body.text.strip(), body.speak)
 
     return app

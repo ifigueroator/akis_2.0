@@ -147,7 +147,7 @@ class GStreamerCameraService:
         return await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
 
     async def _terminate_process(self) -> None:
@@ -182,7 +182,6 @@ class GStreamerCameraService:
                 if self._process.stdout is None:
                     raise RuntimeError("Subproceso GStreamer sin stdout")
                 self._connected = True
-                self._consecutive_failures = 0
 
                 while self._running:
                     t0 = time.perf_counter()
@@ -190,7 +189,8 @@ class GStreamerCameraService:
                         self._process.stdout.readexactly(frame_byte_len),
                         timeout=self._read_timeout_s,
                     )
-                    npu_raw = downscale_rgb_frame(
+                    self._consecutive_failures = 0
+                    npu_raw = await asyncio.to_thread(downscale_rgb_frame,
                         raw,
                         self._width,
                         self._height,
@@ -219,6 +219,7 @@ class GStreamerCameraService:
                 raise
             except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError, RuntimeError) as exc:
                 self._connected = False
+                self._buffer.clear()
                 self._consecutive_failures += 1
                 self._reconnect_count += 1
                 logger.warning(f"Fallo de captura en {self._active_device}: {exc}; reintentando en {self._reconnect_delay_s}s")

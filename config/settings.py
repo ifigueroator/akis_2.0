@@ -105,6 +105,10 @@ class AkisSettings(BaseSettings):
     # Conversación híbrida Radxa/Odonato (Fase 8)
     akis_remote_llm_model: str = "gemma3:4b-it-qat"
     akis_remote_llm_timeout_s: float = Field(default=30.0, ge=2.0, le=120.0)
+    akis_prefer_odonato_for_reasoning: bool = True
+    akis_proactive_default_enabled: bool = False
+    akis_proactive_idle_s: float = Field(default=180.0, ge=15.0, le=3600.0)
+    akis_proactive_cooldown_s: float = Field(default=900.0, ge=30.0, le=7200.0)
     akis_short_term_turns: int = Field(default=6, ge=2, le=20)
     akis_circuit_breaker_failures: int = Field(default=3, ge=1, le=10)
     akis_circuit_breaker_cooldown_s: float = Field(default=30.0, ge=5.0, le=300.0)

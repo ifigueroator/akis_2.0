@@ -47,7 +47,10 @@ async def run_with_timeout(
     token: Optional[CancellationToken] = None,
 ) -> T:
     """Ejecuta una corrutina con timeout obligatorio y soporte de CancellationToken."""
-    if token is not None:
+    if token is not None and token.is_cancelled:
+        task = asyncio.ensure_future(coro)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         token.raise_if_cancelled()
 
     task = asyncio.ensure_future(coro)
@@ -79,6 +82,7 @@ async def run_with_timeout(
         for t in (task, cancel_waiter):
             if not t.done():
                 t.cancel()
+        await asyncio.gather(task, cancel_waiter, return_exceptions=True)
 
 
 class ManagedService(Protocol):
@@ -124,10 +128,10 @@ class ServiceSupervisor:
                 )
                 rec.running = True
                 rec.last_error = None
-            except Exception as exc:
-                rec.running = False
-                rec.last_error = str(exc)
-                logger.error(f"Fallo al iniciar servicio '{name}': {exc}")
+            except BaseException as exc:
+                rec.last_error = type(exc).__name__
+                rec.running = True  # Puede haber iniciado parcialmente.
+                await self.stop_all()
                 raise
 
     async def restart_service(self, name: str) -> None:

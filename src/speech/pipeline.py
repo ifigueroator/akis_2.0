@@ -8,6 +8,7 @@ from typing import Optional
 from src.audio.turn_manager import TurnState, VoiceTurnManager
 from src.audio.vad import EnergyVAD
 from src.core.events import BoundedEventBus, Event, EventPriority
+from src.core.errors import QueueFullError
 from src.core.logging import get_logger
 from src.interfaces.audio import IAudioCapture, ISTTEngine, ITTSEngine, IVoiceActivityDetector
 
@@ -53,7 +54,7 @@ class VoicePipelineService:
         self.wake_word = wake_word.strip().lower()
         self.followup_window_s = followup_window_s
         if self.wake_word == "robot":
-            pattern = r"\brobot|\b(robod|robop|robote|rebote|rob[oó]|roboto|robor|roda|rot|rod|rob|rolo|rodo|rode|robert|roo|rue|cropot|groot|crawad)\b"
+            pattern = r"\brobot\b|\b(robod|robop|robote|rebote|rob[oó]|roboto|robor|roda|rot|rod|rob|rolo|rodo|rode|robert|roo|rue|crobot|crod|cogod|grow-od|growod|pobot|popot|bobot|grotos|cropot|groot|crawad)\b"
         elif self.wake_word:
             pattern = rf"\b{re.escape(self.wake_word)}\b"
         else:
@@ -92,15 +93,6 @@ class VoicePipelineService:
 
     async def stop(self) -> None:
         self._running = False
-        await self.tts.cancel()
-        for comp in (self.tts, self.stt):
-            stop_fn = getattr(comp, "stop", None)
-            if callable(stop_fn):
-                await stop_fn()
-        close_vad = getattr(self.vad, "close", None)
-        if callable(close_vad):
-            close_vad()
-        await self.capture.stop()
         if self._task is not None:
             self._task.cancel()
             try:
@@ -108,6 +100,15 @@ class VoicePipelineService:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        await self.tts.cancel()
+        for comp in (self.tts, self.stt):
+            stop_fn = getattr(comp, "stop", None)
+            if callable(stop_fn):
+                await stop_fn()
+        close_vad = getattr(self.vad, "close", None)
+        if callable(close_vad):
+            await asyncio.to_thread(close_vad)
+        await self.capture.stop()
         logger.info("VoicePipelineService detenido")
 
     async def speak_response(self, text: str) -> None:
@@ -125,22 +126,28 @@ class VoicePipelineService:
             if self.turns.state.value == "speaking":
                 self.turns.set_idle()
 
+    async def _publish(self, event: Event) -> None:
+        try:
+            await self.bus.publish(event)
+        except QueueFullError:
+            logger.warning("Cola de voz saturada; evento descartado: %s", event.topic)
+
     async def _loop(self) -> None:
         async for chunk in self.capture.stream_chunks():
             if not self._running:
                 break
-            is_speech = self.vad.is_speech(chunk, self.sample_rate)
+            is_speech = await asyncio.to_thread(self.vad.is_speech, chunk, self.sample_rate)
             if self.turns.state == TurnState.SPEAKING and is_speech:
                 # Evitar que el eco del parlante Bluetooth dispare barge-in sobre su propia voz
                 if EnergyVAD.compute_rms(chunk) < 2400.0:
                     is_speech = False
-            action = self.turns.feed_chunk(chunk, is_speech)
+            action = self.turns.feed_chunk(chunk, is_speech, chunk_duration_s=len(chunk) / (self.sample_rate * 2))
 
             if action.barge_in:
                 await self.tts.cancel()
-                await self.bus.publish(Event(topic="VOICE_BARGE_IN", priority=EventPriority.HIGH))
+                await self._publish(Event(topic="VOICE_BARGE_IN", priority=EventPriority.HIGH))
             elif action.started_listening:
-                await self.bus.publish(Event(topic="VOICE_LISTENING", priority=EventPriority.HIGH))
+                await self._publish(Event(topic="VOICE_LISTENING", priority=EventPriority.HIGH))
 
             if action.completed_utterance:
                 gate_fn = getattr(self.vad, "has_speech_content", None)
@@ -153,7 +160,7 @@ class VoicePipelineService:
                     logger.debug("Utterance descartada por compuerta acústica previa a Whisper")
                     self.turns.set_idle()
                     continue
-                await self.bus.publish(Event(topic="VOICE_UTTERANCE_CAPTURED", priority=EventPriority.HIGH))
+                await self._publish(Event(topic="VOICE_UTTERANCE_CAPTURED", priority=EventPriority.HIGH))
                 try:
                     text = await self.stt.transcribe(action.completed_utterance, self.sample_rate, "es")
                     if text and _HALLUCINATION_RE.match(text):
@@ -163,7 +170,7 @@ class VoicePipelineService:
                     if text and self._last_spoken_norm and (time.monotonic() - self._last_spoken_ts) <= 10.0:
                         since_spoken = time.monotonic() - self._last_spoken_ts
                         if len(heard_norm) >= 8 and heard_norm in self._last_spoken_norm:
-                            logger.info(f"Eco propio descartado: {text}")
+                            logger.debug("Eco propio descartado")
                             text = ""
                         elif (
                             since_spoken <= 1.8
@@ -171,14 +178,14 @@ class VoicePipelineService:
                             and len(heard_norm.split()) <= 2
                             and heard_norm not in {"si", "sí", "no"}
                         ):
-                            logger.info(f"Eco/ruido residual post-TTS descartado: {text}")
+                            logger.debug("Eco/ruido residual post-TTS descartado")
                             text = ""
                     if text and _SILENCE_CMD_RE.search(text):
-                        logger.info(f"Modo silencio 15s activado por voz: {text}")
+                        logger.info("Modo silencio 15s activado por voz")
                         await self.tts.cancel()
                         self._muted_until = time.monotonic() + 15.0
                         self._last_interaction_ts = 0.0
-                        await self.bus.publish(
+                        await self._publish(
                             Event(
                                 topic="VOICE_MUTED",
                                 payload={"duration_s": 15.0, "text": text},
@@ -191,19 +198,19 @@ class VoicePipelineService:
                         self._last_interaction_ts = time.monotonic()
                         if not stripped:
                             logger.info(f"Wake-word sola detectada ('{text}'); esperando pregunta")
-                            await self.bus.publish(Event(topic="VOICE_LISTENING", priority=EventPriority.HIGH))
+                            await self._publish(Event(topic="VOICE_LISTENING", priority=EventPriority.HIGH))
                         elif (
                             not has_explicit_wake
                             and len(heard_norm.split()) == 1
                             and heard_norm not in {"si", "sí", "no", "ok", "claro", "dale", "bueno"}
                         ):
-                            logger.info(f"Palabra suelta ignorada en seguimiento: {text}")
-                            await self.bus.publish(
+                            logger.debug("Palabra suelta ignorada en seguimiento")
+                            await self._publish(
                                 Event(topic="VOICE_IGNORED", payload={"text": text}, priority=EventPriority.HIGH)
                             )
                         else:
-                            logger.info(f"STT activado ('{self.wake_word}'): {text}")
-                            await self.bus.publish(
+                            logger.debug("STT activado")
+                            await self._publish(
                                 Event(
                                     topic="VOICE_TRANSCRIBED",
                                     payload={"text": text},
@@ -211,8 +218,8 @@ class VoicePipelineService:
                                 )
                             )
                     elif text:
-                        logger.info(f"Frase ignorada sin palabra '{self.wake_word}': {text}")
-                        await self.bus.publish(
+                        logger.debug("Frase ignorada sin wake word")
+                        await self._publish(
                             Event(
                                 topic="VOICE_IGNORED",
                                 payload={"text": text},
@@ -220,12 +227,12 @@ class VoicePipelineService:
                             )
                         )
                     else:
-                        await self.bus.publish(
+                        await self._publish(
                             Event(topic="VOICE_IGNORED", payload={"text": ""}, priority=EventPriority.HIGH)
                         )
                 except Exception as exc:
                     logger.error(f"Error en STT: {exc}")
-                    await self.bus.publish(
+                    await self._publish(
                         Event(topic="VOICE_IGNORED", payload={"text": ""}, priority=EventPriority.HIGH)
                     )
                 finally:

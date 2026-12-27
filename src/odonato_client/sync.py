@@ -40,7 +40,7 @@ class BiometricSyncService:
 
     async def _sync_snapshot_reminders(self, snapshot: Dict[str, Any]) -> int:
         raw_rems = snapshot.get("reminders")
-        if self.reminders is None or not raw_rems:
+        if self.reminders is None or raw_rems is None:
             return 0
         items = [
             ReminderItem(
@@ -54,7 +54,7 @@ class BiometricSyncService:
             )
             for r in raw_rems
         ]
-        return await self.reminders.sync_reminders(items)
+        return await self.reminders.sync_reminders(items, replace=True)
 
     @property
     def is_online(self) -> bool:
@@ -75,12 +75,9 @@ class BiometricSyncService:
             try:
                 snapshot = await self.remote.fetch_biometric_snapshot()
                 users = snapshot.get("users", [])
-                encodings = snapshot.get("user_face_encodings", [])
 
                 active_ids = [str(u["id"]) for u in users if u.get("is_active", True)]
-                upserted_u = await self.cache.upsert_users(users)
-                upserted_e = await self.cache.upsert_face_encodings(encodings)
-                purged = await self.cache.purge_revoked_and_missing(active_ids)
+                upserted_u, upserted_e, purged = await self.cache.apply_biometric_snapshot(snapshot)
                 await self._sync_snapshot_reminders(snapshot)
 
                 # Purga de recuerdos caducados y cancelación de eventos si el usuario pausó aprendizaje o retiró consentimiento

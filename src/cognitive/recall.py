@@ -21,7 +21,7 @@ _REMEMBER_RE = re.compile(
 _RECALL_RE = re.compile(
     r"(?:"
     r"(?:te\s+acuerdas|guardas|recuerdas)\s+(?:de\s+)?(?:qu[eé]\s+(?:hablamos|conversamos)|cuando\s+(?:hablamos|conversamos))"
-    r"|(?:qu[eé]|de\s+qu[eé]|cu[aá]les?\s+fueron)\s+(?:hablamos|conversamos|platicamos)"
+    r"|(?:(?:todo\s+)?lo\s+que|qu[eé]|de\s+qu[eé]|cu[aá]les?\s+fueron)\s+(?:hablamos|conversamos|platicamos|dijimos)"
     r"|(?:est[aá]bamos|estuvimos)\s+(?:hablando|conversando)"
     r"|(?:hace\s+un\s+rato|reci[eé]n|m[aá]s\s+temprano|hace\s+unas\s+horas)\s+(?:.*?)(?:habl|convers|dij|mencion)"
     r"|conversaciones\s+(?:pasadas|anteriores|de\s+ayer|de\s+hoy)"
@@ -199,6 +199,7 @@ class ConversationRecallManager:
         if not items:
             if can_broaden:
                 self.awaiting_broaden_search = True
+                self.pending_expires_at = time.monotonic() + self.selection_ttl_s
                 self._pending_owner = owner
                 return f"No tengo conversaciones guardadas de {label}. ¿Quieres que busque en los últimos días?"
             self.clear_pending()
@@ -236,6 +237,9 @@ class ConversationRecallManager:
             owner != self._pending_owner
             or session is None
             or session.state != IdentityState.AUTHENTICATED
+            or session.expires_at <= datetime.now().astimezone()
+            or await self.bridge.cache.get_user_role(session.person_id) is None
+            or time.monotonic() > self.pending_expires_at
         ):
             self.clear_pending()
 

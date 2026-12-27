@@ -63,7 +63,7 @@ async def test_regression_1_session_switch_and_expiry_isolates_history_pending_a
             ]
         )
         bridge = CognitiveContextBridge(cache=cache, outbox=outbox)
-        now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
         sess_alice_auth = ActiveSession("u-alice", "Alice", "user", IdentityState.AUTHENTICATED, now + timedelta(minutes=5))
         sess_alice_known = ActiveSession("u-alice", "Alice", "user", IdentityState.KNOWN, now + timedelta(minutes=5))
         sess_bob_auth = ActiveSession("u-bob", "Bob", "user", IdentityState.AUTHENTICATED, now + timedelta(minutes=5))

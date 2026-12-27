@@ -49,9 +49,11 @@ class WhisperRknnEngine:
         self.u2b = {v: k for k, v in b2u.items()}
 
         self.sot_id = self.tok_to_id["<|startoftranscript|>"]
+        self.sop_id = self.tok_to_id.get("<|startofprev|>")
         self.transcribe_id = self.tok_to_id["<|transcribe|>"]
         self.notimestamps_id = self.tok_to_id["<|notimestamps|>"]
         self.eot_id = self.tok_to_id["<|endoftext|>"]
+        self.prompt_ids = self._encode_prompt("Robot, AKIS, Odonato, qué día es hoy, qué día cae, recuerda, sí, no.")
 
         self.rknn = RKNNLite(verbose=False)
         if self.rknn.load_rknn(str(model_dir / "encoder.rknn")) != 0:
@@ -82,6 +84,11 @@ class WhisperRknnEngine:
         if sample_rate != 16000 and len(wav) > 0:
             n_out = int(len(wav) * 16000 / sample_rate)
             wav = np.interp(np.linspace(0, len(wav) - 1, n_out), np.arange(len(wav)), wav).astype(np.float32)
+        if len(wav) > 0:
+            wav = wav - float(np.mean(wav))
+            peak = float(np.max(np.abs(wav)))
+            if 0.008 < peak < 0.45:
+                wav = wav * (0.55 / peak)
 
         n_samples = 480000
         if len(wav) > n_samples:
@@ -96,6 +103,27 @@ class WhisperRknnEngine:
         log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
         return ((log_spec + 4.0) / 4.0)[np.newaxis, :, :].astype(np.float32)
 
+    def _encode_prompt(self, text: str) -> List[int]:
+        if self.sop_id is None or not text:
+            return []
+        b2u = _bytes_to_unicode()
+        u_str = "".join(b2u[b] for b in text.encode("utf-8"))
+        ids: List[int] = []
+        i = 0
+        while i < len(u_str):
+            best = None
+            for j in range(min(len(u_str), i + 16), i, -1):
+                sub = u_str[i:j]
+                if sub in self.tok_to_id:
+                    best = self.tok_to_id[sub]
+                    i = j
+                    break
+            if best is None:
+                i += 1
+            else:
+                ids.append(best)
+        return ids
+
     def _decode_tokens(self, ids: List[int]) -> str:
         toks = [self.id_to_tok[i] for i in ids if i in self.id_to_tok and not self.id_to_tok[i].startswith("<|")]
         raw = bytearray([self.u2b[ch] for tok in toks for ch in tok if ch in self.u2b])
@@ -108,7 +136,8 @@ class WhisperRknnEngine:
         enc_hidden = self.rknn.inference(inputs=[mel], data_format="nchw")[0]
 
         lang_tok = self.tok_to_id.get(f"<|{language}|>", self.tok_to_id.get("<|es|>", self.sot_id))
-        prompt = [self.sot_id, lang_tok, self.transcribe_id, self.notimestamps_id]
+        prefix = ([self.sop_id] + self.prompt_ids) if (self.sop_id is not None and self.prompt_ids) else []
+        prompt = prefix + [self.sot_id, lang_tok, self.transcribe_id, self.notimestamps_id]
         outs = self.dec0.run(
             None,
             {

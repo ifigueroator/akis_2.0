@@ -47,6 +47,13 @@ _TIME_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MONTH_MAP = {name: idx for idx, name in enumerate(_MONTHS_ES) if name}
+_MONTH_MAP["setiembre"] = 9
+_SPECIFIC_DATE_RE = re.compile(
+    r"\b(\d{1,2})\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)(?:\s+(?:de|del(?:\s+a[nñ]o)?)\s+(\d{4}))?\b",
+    re.IGNORECASE,
+)
+
 _DATE_RE = re.compile(
     r"\b(qu[eé]\s+d[ií]a\s+(?:y\s+hora\s+)?(?:es|ser[aá]|fue|estamos|de\s+la\s+semana\s+es)(?:\s+(?:hoy|ma[nñ]ana|pasado\s+ma[nñ]ana|ayer|anteayer))?|en\s+qu[eé]\s+d[ií]a\s+estamos|dime\s+(?:qu[eé]\s+d[ií]a\s+(?:es|ser[aá])|la\s+fecha)|qu[eé]\s+fecha\s+(?:es|ser[aá]|estamos)(?:\s+(?:hoy|ma[nñ]ana|ayer))?|cu[aá]l\s+es\s+la\s+fecha|a\s+cu[aá]nto\s+estamos|fecha\s+de\s+(?:hoy|ma[nñ]ana|ayer)|(?:hoy|ma[nñ]ana|ayer)\s+qu[eé]\s+d[ií]a\s+(?:es|ser[aá]|fue))\b",
     re.IGNORECASE,
@@ -146,6 +153,37 @@ class FastPathResponder:
         math_reply = _try_basic_math(clean)
         if math_reply is not None:
             return math_reply
+
+        m_spec = _SPECIFIC_DATE_RE.search(clean)
+        is_memory_or_reminder = bool(
+            re.search(
+                r"\b(?:recuerda|recu[eé]rdame|recordar|anota|agenda|cita|cumplea[nñ]os|guarda|tengo\s+(?:que|una?))\b",
+                clean,
+                re.IGNORECASE,
+            )
+        )
+        asks_date_or_weekday = (
+            clean.startswith("¿")
+            or clean.endswith("?")
+            or bool(
+                re.search(
+                    r"\b(?:qu[eé]|que|cu[aá]ndo|cuando|d[ií]a|dia|fecha|cae|caer|cay[oó]|es|ser[aá]|sera|fue|dir[aá])\b",
+                    clean,
+                    re.IGNORECASE,
+                )
+            )
+        )
+        if m_spec and not is_memory_or_reminder and asks_date_or_weekday:
+            now = self._now_fn()
+            day = int(m_spec.group(1))
+            month_name = m_spec.group(2).lower()
+            month = _MONTH_MAP[month_name]
+            year = int(m_spec.group(3)) if m_spec.group(3) else now.year
+            try:
+                target = datetime(year, month, day)
+                return f"El {day} de {_MONTHS_ES[month]} de {year} cae {_DAYS_ES[target.weekday()]}."
+            except ValueError:
+                return "Esa fecha no es válida en el calendario."
 
         asks_time = bool(_TIME_RE.search(clean))
         asks_date = bool(_DATE_RE.search(clean))

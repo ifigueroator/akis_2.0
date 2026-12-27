@@ -2,6 +2,10 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import asyncio
+import math
+import os
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 import uuid
@@ -112,6 +116,15 @@ CREATE TABLE IF NOT EXISTS alert_audit_log (
     detail TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS response_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT,
+    query_text TEXT NOT NULL,
+    response_text TEXT NOT NULL,
+    source TEXT NOT NULL,
+    reward INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -129,14 +142,50 @@ def parse_vector_text(raw: Any, expected_dim: int = 128) -> Optional[List[float]
             return None
         if not text.startswith("["):
             text = f"[{text}]"
-        vec = json.loads(text)
+        try:
+            vec = json.loads(text)
+        except (ValueError, TypeError):
+            return None
     elif isinstance(raw, (list, tuple)):
         vec = list(raw)
     else:
         return None
-    if len(vec) != expected_dim:
+    if not isinstance(vec, list) or len(vec) != expected_dim:
         return None
-    return [float(x) for x in vec]
+    try:
+        result = [float(x) for x in vec]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if all(math.isfinite(x) for x in result) and any(x != 0 for x in result) else None
+
+
+def cache_operation(*, write: bool = False):
+    """Serializa operaciones SQLite; una escritura externa equivale a una transacción."""
+    def decorate(fn):
+        @wraps(fn)
+        async def wrapped(self, *args, **kwargs):
+            cache = self if isinstance(self, AkisCacheDB) else self.cache
+            task = asyncio.current_task()
+            if cache._owner is task:
+                return await fn(self, *args, **kwargs)
+            async with cache._lock:
+                cache._owner = task
+                conn = cache._require_conn()
+                try:
+                    if write:
+                        await conn.execute("BEGIN IMMEDIATE")
+                    result = await fn(self, *args, **kwargs)
+                    if write:
+                        await conn.commit()
+                    return result
+                except BaseException:
+                    if write:
+                        await conn.rollback()
+                    raise
+                finally:
+                    cache._owner = None
+        return wrapped
+    return decorate
 
 
 class AkisCacheDB:
@@ -146,9 +195,18 @@ class AkisCacheDB:
         self.db_path = Path(db_path)
         self.offline_ttl_s = offline_ttl_s
         self.conn: Optional[aiosqlite.Connection] = None
+        self._lock = asyncio.Lock()
+        self._owner = None
 
     async def initialize(self) -> None:
+        if self.conn is not None:
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # La caché contiene datos biométricos y de salud. No se crea con permisos globales.
+        if str(self.db_path) != ":memory:":
+            fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+            os.chmod(self.db_path, 0o600)
         self.conn = await aiosqlite.connect(str(self.db_path))
         self.conn.row_factory = aiosqlite.Row
         await self.conn.executescript(SCHEMA_SQL)
@@ -156,6 +214,13 @@ class AkisCacheDB:
         await self._ensure_column("user_cognitive_profiles", "auto_memory_consent", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("local_reminders", "delivery_attempts", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("local_reminders", "last_error", "TEXT")
+        await self._ensure_column("local_reminders", "last_attempt_date", "TEXT")
+        await self.conn.executescript("""
+            CREATE INDEX IF NOT EXISTS idx_enc_user ON user_face_encodings(user_id);
+            CREATE INDEX IF NOT EXISTS idx_mem_user_date ON robot_memories(user_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_reminder_user ON local_reminders(user_id);
+        """)
         await self.conn.commit()
         logger.info(f"AkisCacheDB inicializada en {self.db_path}")
 
@@ -176,6 +241,7 @@ class AkisCacheDB:
             raise RuntimeError("AkisCacheDB no inicializada")
         return self.conn
 
+    @cache_operation(write=True)
     async def upsert_users(self, users: Sequence[Dict[str, Any]]) -> int:
         conn = self._require_conn()
         now = _utc_now()
@@ -199,6 +265,9 @@ class AkisCacheDB:
                     role = excluded.role,
                     is_active = excluded.is_active,
                     face_embedding = excluded.face_embedding,
+                    model_id = excluded.model_id,
+                    model_version = excluded.model_version,
+                    preprocessing_version = excluded.preprocessing_version,
                     updated_at = excluded.updated_at,
                     synced_at = excluded.synced_at,
                     expires_at = excluded.expires_at
@@ -209,18 +278,18 @@ class AkisCacheDB:
                     str(u.get("role", "user")),
                     is_active,
                     emb_json,
-                    FACE_API_SPEC_ID,
-                    FACE_API_SPEC_VERSION,
-                    FACE_API_PREPROC_VERSION,
+                    str(u.get("model_id") or FACE_API_SPEC_ID),
+                    str(u.get("model_version") or FACE_API_SPEC_VERSION),
+                    str(u.get("preprocessing_version") or FACE_API_PREPROC_VERSION),
                     str(u["updated_at"]) if u.get("updated_at") else None,
                     now_iso,
                     exp_iso,
                 ),
             )
             count += 1
-        await conn.commit()
         return count
 
+    @cache_operation(write=True)
     async def upsert_face_encodings(self, encodings: Sequence[Dict[str, Any]]) -> int:
         conn = self._require_conn()
         count = 0
@@ -237,7 +306,11 @@ class AkisCacheDB:
                 ON CONFLICT(id) DO UPDATE SET
                     face_encoding = excluded.face_encoding,
                     quality_score = excluded.quality_score,
-                    source = excluded.source
+                    source = excluded.source,
+                    user_id = excluded.user_id,
+                    model_id = excluded.model_id,
+                    model_version = excluded.model_version,
+                    preprocessing_version = excluded.preprocessing_version
                 """,
                 (
                     str(item["id"]),
@@ -245,16 +318,16 @@ class AkisCacheDB:
                     json.dumps(vec),
                     item.get("quality_score"),
                     item.get("source"),
-                    FACE_API_SPEC_ID,
-                    FACE_API_SPEC_VERSION,
-                    FACE_API_PREPROC_VERSION,
+                    str(item.get("model_id") or FACE_API_SPEC_ID),
+                    str(item.get("model_version") or FACE_API_SPEC_VERSION),
+                    str(item.get("preprocessing_version") or FACE_API_PREPROC_VERSION),
                     str(item["created_at"]) if item.get("created_at") else None,
                 ),
             )
             count += 1
-        await conn.commit()
         return count
 
+    @cache_operation(write=True)
     async def purge_revoked_and_missing(self, active_user_ids: Sequence[str]) -> int:
         """Elimina de la caché local usuarios revocados (is_active=0) o borrados en Odonato."""
         conn = self._require_conn()
@@ -265,22 +338,35 @@ class AkisCacheDB:
         if not to_delete:
             return 0
         placeholders = ",".join("?" for _ in to_delete)
+        await conn.execute(f"DELETE FROM outbox_events WHERE event_type = 'robot_memory' AND person_id IN ({placeholders})", to_delete)
         await conn.execute(f"DELETE FROM users WHERE id IN ({placeholders})", to_delete)
-        await conn.commit()
         return len(to_delete)
 
+    @cache_operation(write=True)
+    async def apply_biometric_snapshot(self, payload: Dict[str, Any]) -> tuple[int, int, int]:
+        if not isinstance(payload.get("users"), list) or not isinstance(payload.get("user_face_encodings"), list):
+            raise ValueError("Snapshot biométrico incompleto")
+        users = payload["users"]
+        active_ids = [str(u["id"]) for u in users if u.get("is_active", True)]
+        count = await self.upsert_users(users)
+        purged = await self.purge_revoked_and_missing(active_ids)
+        conn = self._require_conn()
+        await conn.execute("DELETE FROM user_face_encodings")
+        encodings = [e for e in payload["user_face_encodings"] if str(e.get("user_id")) in active_ids]
+        if isinstance(payload.get("profiles"), list):
+            await conn.execute("DELETE FROM user_cognitive_profiles")
+            await self.upsert_cognitive_profiles([p for p in payload["profiles"] if str(p.get("user_id")) in active_ids])
+        elif "profiles" in payload:
+            await conn.execute("UPDATE user_cognitive_profiles SET auto_memory_consent = 0")
+        return count, await self.upsert_face_encodings(encodings), purged
+
+    @cache_operation(write=True)
     async def rebuild_from_snapshot(self, payload: Dict[str, Any]) -> None:
         """Reconstruye tablas biométricas desde Odonato preservando recuerdos y recordatorios vigentes."""
-        conn = self._require_conn()
-        users = payload.get("users", [])
-        active_ids = [str(u["id"]) for u in users if u.get("is_active", True)]
-        await conn.execute("DELETE FROM user_face_encodings")
-        await conn.commit()
-        await self.upsert_users(users)
-        await self.purge_revoked_and_missing(active_ids)
-        await self.upsert_face_encodings(payload.get("user_face_encodings", []))
+        await self.apply_biometric_snapshot(payload)
         await self.set_meta("last_rebuild_at", _utc_now().isoformat())
 
+    @cache_operation()
     async def load_active_gallery(self, *, now: Optional[datetime] = None) -> List[StoredIdentity]:
         """Carga identidades activas y no caducadas para reconocimiento local."""
         conn = self._require_conn()
@@ -343,6 +429,7 @@ class AkisCacheDB:
 
         return gallery
 
+    @cache_operation()
     async def get_user_role(self, person_id: str, *, now: Optional[datetime] = None) -> Optional[str]:
         conn = self._require_conn()
         ref_now = (now or _utc_now()).isoformat()
@@ -353,20 +440,22 @@ class AkisCacheDB:
         row = await cur.fetchone()
         return str(row["role"]) if row else None
 
+    @cache_operation(write=True)
     async def set_meta(self, key: str, value: str) -> None:
         conn = self._require_conn()
         await conn.execute(
             "INSERT INTO sync_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
-        await conn.commit()
 
+    @cache_operation()
     async def get_meta(self, key: str) -> Optional[str]:
         conn = self._require_conn()
         cur = await conn.execute("SELECT value FROM sync_meta WHERE key = ?", (key,))
         row = await cur.fetchone()
         return str(row["value"]) if row else None
 
+    @cache_operation(write=True)
     async def upsert_cognitive_profiles(self, profiles: Sequence[Dict[str, Any]]) -> int:
         conn = self._require_conn()
         count = 0
@@ -404,9 +493,9 @@ class AkisCacheDB:
                 ),
             )
             count += 1
-        await conn.commit()
         return count
 
+    @cache_operation(write=True)
     async def upsert_robot_memories(self, memories: Sequence[Dict[str, Any]], expected_dim: int = 1536) -> int:
         conn = self._require_conn()
         count = 0
@@ -424,6 +513,7 @@ class AkisCacheDB:
                     memory_text = excluded.memory_text,
                     embedding_1536 = excluded.embedding_1536,
                     metadata = excluded.metadata
+                WHERE robot_memories.user_id = excluded.user_id
                 """,
                 (
                     str(m["id"]),
@@ -435,9 +525,9 @@ class AkisCacheDB:
                 ),
             )
             count += 1
-        await conn.commit()
         return count
 
+    @cache_operation()
     async def get_cognitive_profile(self, user_id: str, *, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
         conn = self._require_conn()
         ref_now = (now or _utc_now()).isoformat()
@@ -465,6 +555,7 @@ class AkisCacheDB:
             "auto_memory_consent": bool(row["auto_memory_consent"]),
         }
 
+    @cache_operation()
     async def list_user_memories(
         self,
         user_id: str,
@@ -499,6 +590,7 @@ class AkisCacheDB:
             for r in rows
         ]
 
+    @cache_operation(write=True)
     async def insert_local_memory(
         self,
         user_id: str,
@@ -521,9 +613,9 @@ class AkisCacheDB:
             """,
             (mem_id, user_id, memory_text.strip(), json.dumps(metadata or {}, ensure_ascii=False), ts, exp),
         )
-        await conn.commit()
         return mem_id
 
+    @cache_operation(write=True)
     async def record_local_memory_with_outbox(
         self,
         *,
@@ -539,6 +631,14 @@ class AkisCacheDB:
         ts_iso = created_at.astimezone(timezone.utc).isoformat()
         exp_iso = expires_at.astimezone(timezone.utc).isoformat()
         clean = memory_text.strip()
+        if not await self.get_user_role(user_id):
+            raise ValueError("Usuario no autorizado para almacenar")
+        profile = await self.get_cognitive_profile(user_id)
+        if (profile and profile.get("is_learning_paused")) or (metadata.get("auto_save") and not (profile and profile.get("auto_memory_consent"))):
+            raise ValueError("Aprendizaje pausado o consentimiento retirado")
+        existing = await (await conn.execute("SELECT user_id, memory_text FROM robot_memories WHERE id = ?", (memory_id,))).fetchone()
+        if existing and (existing["user_id"] != user_id or existing["memory_text"] != clean):
+            raise ValueError("ID de recuerdo en conflicto")
         outbox_payload = {
             "id": memory_id,
             "user_id": user_id,
@@ -562,16 +662,17 @@ class AkisCacheDB:
             """,
             (memory_id, user_id, json.dumps(outbox_payload, ensure_ascii=False), ts_iso),
         )
-        await conn.commit()
         return memory_id
 
+    @cache_operation(write=True)
     async def purge_expired_memories(self, *, now: Optional[datetime] = None) -> int:
         conn = self._require_conn()
         ref_now = (now or _utc_now()).astimezone(timezone.utc).isoformat()
+        await conn.execute("DELETE FROM outbox_events WHERE event_type = 'robot_memory' AND event_id IN (SELECT id FROM robot_memories WHERE expires_at IS NOT NULL AND expires_at <= ?)", (ref_now,))
         cur = await conn.execute("DELETE FROM robot_memories WHERE expires_at IS NOT NULL AND expires_at <= ?", (ref_now,))
-        await conn.commit()
         return cur.rowcount
 
+    @cache_operation()
     async def search_memories_by_range(
         self,
         user_id: str,
@@ -632,3 +733,96 @@ class AkisCacheDB:
                 break
         return results
 
+    @cache_operation(write=True)
+    async def save_response_feedback(
+        self,
+        *,
+        user_id: Optional[str],
+        query_text: str,
+        response_text: str,
+        source: str,
+        reward: int,
+    ) -> None:
+        conn = self._require_conn()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            """
+            INSERT INTO response_feedback (user_id, query_text, response_text, source, reward, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, query_text[:300], response_text[:500], source or "local", 1 if reward > 0 else -1, now_iso),
+        )
+
+    @cache_operation()
+    async def get_feedback_summary(
+        self,
+        *,
+        user_id: Optional[str] = None,
+        query: Optional[str] = None,
+        limit: int = 3,
+    ) -> Dict[str, Any]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT source,
+                   SUM(CASE WHEN reward > 0 THEN 1 ELSE 0 END) AS likes,
+                   SUM(CASE WHEN reward < 0 THEN 1 ELSE 0 END) AS dislikes
+            FROM response_feedback
+            GROUP BY source
+            """
+        )
+        source_rows = await cur.fetchall()
+        source_scores: Dict[str, Dict[str, int]] = {}
+        total_likes = 0
+        total_dislikes = 0
+        for r in source_rows:
+            lk = int(r["likes"] or 0)
+            dl = int(r["dislikes"] or 0)
+            source_scores[str(r["source"])] = {"likes": lk, "dislikes": dl, "net": lk - dl}
+            total_likes += lk
+            total_dislikes += dl
+
+        if user_id:
+            cur2 = await conn.execute(
+                """
+                SELECT query_text, response_text, source, reward
+                FROM response_feedback
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (user_id, max(1, limit * 2)),
+            )
+        else:
+            cur2 = await conn.execute(
+                """
+                SELECT query_text, response_text, source, reward
+                FROM response_feedback
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, limit * 2),),
+            )
+        recent = [
+            {
+                "query": r["query_text"],
+                "response": r["response_text"],
+                "source": r["source"],
+                "reward": int(r["reward"]),
+            }
+            for r in await cur2.fetchall()
+        ]
+        if query:
+            terms = [t.lower() for t in query.split() if len(t) >= 4]
+            if terms:
+                def _rel(item: Dict[str, Any]) -> tuple[int, int]:
+                    q_low = str(item.get("query", "")).lower()
+                    hits = sum(1 for t in terms if t in q_low)
+                    return (hits, 1 if item.get("reward", 0) < 0 else 0)
+                recent.sort(key=_rel, reverse=True)
+        return {
+            "likes": total_likes,
+            "dislikes": total_dislikes,
+            "source_scores": source_scores,
+            "recent": recent[:limit],
+        }

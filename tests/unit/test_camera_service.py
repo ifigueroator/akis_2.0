@@ -10,6 +10,8 @@ class _FakeStdout:
 
     async def readexactly(self, n: int) -> bytes:
         if not self._chunks:
+            if getattr(self, "stay_connected", False):
+                await asyncio.Future()
             raise asyncio.IncompleteReadError(partial=b"", expected=n)
         chunk = self._chunks.pop(0)
         if len(chunk) < n:
@@ -53,7 +55,9 @@ async def test_camera_service_captures_and_recovers_on_disconnect() -> None:
         if len(spawn_calls) == 1:
             # 1 frame then EOF (simula desconexión)
             return _FakeProc([frame_bytes])
-        return _FakeProc([frame_bytes, frame_bytes])
+        proc = _FakeProc([frame_bytes, frame_bytes])
+        proc.stdout.stay_connected = True
+        return proc
 
     svc._spawn_pipeline = fake_spawn  # type: ignore[method-assign]
 

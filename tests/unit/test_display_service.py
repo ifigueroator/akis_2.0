@@ -152,3 +152,36 @@ async def test_coordinator_touch_volume_and_two_tap_poweroff(tmp_path) -> None:
     await coord.stop()
     await display.stop()
     await bus.stop()
+
+
+async def test_rl_feedback_persistence_and_display_source(tmp_path) -> None:
+    cache = AkisCacheDB(tmp_path / "rl_cache.db")
+    await cache.initialize()
+    await cache.save_response_feedback(
+        user_id="u1",
+        query_text="¿Qué hora es?",
+        response_text="Son las 10",
+        source="local",
+        reward=1,
+    )
+    await cache.save_response_feedback(
+        user_id="u1",
+        query_text="Explícame la gravedad",
+        response_text="Error",
+        source="odonato",
+        reward=-1,
+    )
+    summary = await cache.get_feedback_summary(user_id="u1")
+    assert summary["likes"] == 1
+    assert summary["dislikes"] == 1
+    assert summary["source_scores"]["local"]["net"] == 1
+    assert summary["source_scores"]["odonato"]["net"] == -1
+
+    renderer = AccessibleUIRenderer(480, 320)
+    raw_radxa = renderer.render_rgb888(DisplayState(mode=DisplayMode.IDLE, response_source="local", feedback_state="up"))
+    raw_odo = renderer.render_rgb888(DisplayState(mode=DisplayMode.SPEAKING, response_source="odonato", feedback_state="down"))
+    assert len(raw_radxa) == 480 * 320 * 3
+    assert len(raw_odo) == 480 * 320 * 3
+    assert hit_test_touch_button(40, 140) == "thumb_up"
+    assert hit_test_touch_button(430, 140) == "thumb_down"
+    await cache.close()

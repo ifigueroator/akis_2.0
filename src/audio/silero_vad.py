@@ -2,6 +2,9 @@
 
 import importlib.util
 import json
+import os
+import select
+import time
 from pathlib import Path
 import struct
 import subprocess
@@ -31,7 +34,7 @@ class SileroVAD:
         self.fallback_vad = fallback_vad or EnergyVAD()
         self.python_binary = python_binary or self._resolve_python()
         self._proc: Optional[subprocess.Popen[bytes]] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._disabled = False
 
     @staticmethod
@@ -42,6 +45,20 @@ class SileroVAD:
         if importlib.util.find_spec("onnxruntime") is not None:
             return sys.executable
         return None
+
+    @staticmethod
+    def _read_line(pipe, timeout: float) -> str:
+        deadline = time.monotonic() + timeout
+        data = bytearray()
+        while len(data) < 4096:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([pipe], [], [], remaining)[0]:
+                raise TimeoutError("Silero worker no respondió")
+            ch = os.read(pipe.fileno(), 1)
+            if not ch or ch == b"\n":
+                return data.decode("utf-8", errors="replace").strip()
+            data.extend(ch)
+        raise ValueError("Respuesta Silero demasiado larga")
 
     def _ensure_worker(self) -> Optional[subprocess.Popen[bytes]]:
         if self._disabled or not self.python_binary or not self.model_path.exists():
@@ -59,10 +76,12 @@ class SileroVAD:
                 [self.python_binary, "-u", str(worker), "--model", str(self.model_path)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
             )
             assert proc.stdout is not None
-            ready_line = proc.stdout.readline().decode("utf-8", errors="ignore").strip()
+            self._proc = proc
+            ready_line = self._read_line(proc.stdout, 10.0)
             if not ready_line.startswith("{") or not json.loads(ready_line).get("ready"):
                 raise RuntimeError("Silero VAD worker no reportó ready")
             self._proc = proc
@@ -71,6 +90,7 @@ class SileroVAD:
         except Exception as exc:
             logger.warning(f"SileroVAD no disponible (usando EnergyVAD): {exc}")
             self._disabled = True
+            self.close()
             return None
 
     def is_speech(self, pcm_chunk: bytes, sample_rate: int = 16000) -> bool:
@@ -83,7 +103,7 @@ class SileroVAD:
                     proc.stdin.write(struct.pack(">I", len(pcm_chunk)))
                     proc.stdin.write(pcm_chunk)
                     proc.stdin.flush()
-                    line = proc.stdout.readline().decode("utf-8", errors="ignore").strip()
+                    line = self._read_line(proc.stdout, 0.5)
                     if line:
                         return float(line) >= self.threshold
                 except Exception as exc:
@@ -95,6 +115,10 @@ class SileroVAD:
         return self.fallback_vad.has_speech_content(audio_pcm, sample_rate, min_voiced_s=min_voiced_s)
 
     def close(self) -> None:
+        with self._lock:
+            self._close_worker()
+
+    def _close_worker(self) -> None:
         proc = self._proc
         self._proc = None
         if proc is not None and proc.poll() is None:

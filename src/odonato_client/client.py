@@ -1,6 +1,7 @@
 """Cliente seguro hacia Odonato (API HTTP + PostgreSQL sin modificar esquema)."""
 
 import json
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 import uuid
 import asyncpg
@@ -34,7 +35,7 @@ class OdonatoBiometricClient:
 
     async def start(self) -> None:
         if self._http is None:
-            self._http = httpx.AsyncClient(base_url=self.api_url, timeout=self.timeout_s)
+            self._http = httpx.AsyncClient(base_url=self.api_url, timeout=self.timeout_s, trust_env=False)
         if self.db_dsn and self._pool is None:
             try:
                 self._pool = await asyncpg.create_pool(
@@ -119,12 +120,28 @@ class OdonatoBiometricClient:
                     """
                 )
             except Exception:
-                rem_rows = []
+                rem_rows = None
+
+            try:
+                profile_rows = await conn.fetch(
+                    """
+                    SELECT p.user_id::text AS user_id, p.bio_summary, p.preferred_tone,
+                           p.verbosity_level, p.facts, p.negative_guidelines,
+                           p.is_learning_paused, p.auto_memory_consent, p.updated_at
+                    FROM user_cognitive_profiles p
+                    JOIN users u ON u.id = p.user_id
+                    WHERE u.is_active = TRUE
+                    """
+                )
+            except Exception as exc:
+                logger.warning("Perfil cognitivo no disponible: %s", type(exc).__name__)
+                profile_rows = None
 
         return {
+            "profiles": [dict(r) for r in profile_rows] if profile_rows is not None else None,
             "users": [dict(r) for r in user_rows],
             "user_face_encodings": [dict(r) for r in enc_rows],
-            "reminders": [dict(r) for r in rem_rows],
+            "reminders": [dict(r) for r in rem_rows] if rem_rows is not None else None,
         }
 
     @staticmethod
@@ -150,37 +167,51 @@ class OdonatoBiometricClient:
                 return False
             user_id = str(payload.get("user_id") or event.get("person_id") or "")
             memory_text = str(payload.get("memory_text") or "").strip()
-            if not user_id or not memory_text:
+            meta = payload.get("metadata") or {}
+            if not user_id or not memory_text or event.get("person_id") != user_id or meta.get("consent_granted") is not True:
                 return False
-            vec = await self.embed_fn(memory_text)
-            vec_str = "[" + ",".join(str(float(x)) for x in vec) + "]"
+            try:
+                if datetime.fromisoformat(payload["expires_at"]) <= datetime.now(timezone.utc):
+                    return False
+            except (KeyError, ValueError, TypeError):
+                return False
             mem_uuid = self._stable_uuid(str(payload.get("id") or event["event_id"]))
             meta_json = json.dumps(payload.get("metadata") or {}, ensure_ascii=False)
+            auto_save = bool((payload.get("metadata") or {}).get("auto_save"))
             async with self._pool.acquire() as conn:
                 paused = await conn.fetchval(
                     """
-                    SELECT COALESCE(p.is_learning_paused, FALSE)
+                    SELECT COALESCE(p.is_learning_paused, FALSE) OR ($2::boolean AND NOT COALESCE(p.auto_memory_consent, FALSE))
                     FROM users u
                     LEFT JOIN user_cognitive_profiles p ON p.user_id = u.id
                     WHERE u.id = $1::uuid AND u.is_active = TRUE
                     """,
-                    user_id,
+                    user_id, auto_save,
                 )
                 if paused is None or paused is True:
                     logger.info(f"Evento 'robot_memory' omitido en Odonato (usuario inactivo o pausado): {user_id}")
                     return False
-                await conn.execute(
+                vec = await self.embed_fn(memory_text)
+                from src.cognitive.odonato_memory import normalize_1536
+                vec_str = "[" + ",".join(str(x) for x in normalize_1536(vec)) + "]"
+                result = await conn.execute(
                     """
                     INSERT INTO robot_memories (id, user_id, memory_text, embedding, metadata)
-                    VALUES ($1::uuid, $2::uuid, $3, $4::vector, $5::jsonb)
+                    SELECT $1::uuid, $2::uuid, $3, $4::vector, $5::jsonb
+                    FROM users u LEFT JOIN user_cognitive_profiles p ON p.user_id = u.id
+                    WHERE u.id = $2::uuid AND u.is_active = TRUE
+                      AND NOT COALESCE(p.is_learning_paused, FALSE)
+                      AND (NOT $6::boolean OR COALESCE(p.auto_memory_consent, FALSE))
                     ON CONFLICT (id) DO NOTHING
                     """,
                     mem_uuid,
                     user_id,
                     memory_text,
                     vec_str,
-                    meta_json,
+                    meta_json, auto_save,
                 )
+                if result == "INSERT 0 0":
+                    return bool(await conn.fetchval("SELECT EXISTS (SELECT 1 FROM robot_memories WHERE id=$1::uuid AND user_id=$2::uuid)", mem_uuid, user_id))
             return True
 
         if ev_type != "biometric_access_log":

@@ -28,16 +28,21 @@ class TouchButton:
 
 
 TOUCH_BUTTONS: Tuple[TouchButton, ...] = (
-    TouchButton(id="vol_down", label="- VOL", x1=14, y1=254, x2=108, y2=310),
-    TouchButton(id="vol_up", label="+ VOL", x1=196, y1=254, x2=290, y2=310),
-    TouchButton(id="power", label="APAGAR", x1=306, y1=254, x2=466, y2=310),
+    TouchButton(id="proactive_toggle", label="PROACTIVO", x1=336, y1=48, x2=466, y2=80),
+    TouchButton(id="thumb_up", label="BIEN", x1=16, y1=110, x2=76, y2=170),
+    TouchButton(id="thumb_down", label="MAL", x1=404, y1=110, x2=464, y2=170),
+    TouchButton(id="vol_down", label="- VOL", x1=22, y1=260, x2=106, y2=300),
+    TouchButton(id="vol_up", label="+ VOL", x1=214, y1=260, x2=298, y2=300),
+    TouchButton(id="power", label="APAGAR", x1=344, y1=260, x2=458, y2=300),
 )
 
-
 _FINGER_HITBOXES: Tuple[Tuple[str, int, int, int, int], ...] = (
-    ("vol_down", 0, 240, 122, 319),
-    ("vol_up", 182, 240, 298, 319),
-    ("power", 302, 240, 479, 319),
+    ("proactive_toggle", 324, 42, 479, 92),
+    ("thumb_up", 0, 95, 92, 188),
+    ("thumb_down", 388, 95, 479, 188),
+    ("vol_down", 0, 244, 122, 319),
+    ("vol_up", 198, 244, 314, 319),
+    ("power", 330, 244, 479, 319),
 )
 
 
@@ -61,6 +66,9 @@ class DisplayState:
     bt_speaker_name: str = ""
     volume_percent: int = 25
     shutdown_confirm: bool = False
+    response_source: str = ""
+    feedback_state: str = ""
+    proactive_enabled: bool = False
 
 
 class IDisplayService(Protocol):

@@ -100,6 +100,7 @@ class BoundedEventBus:
                 f"Evento de prioridad {incoming[2].priority.name} rechazado por cola saturada con mayor prioridad"
             )
         internal.pop(worst_idx)
+        self._queue.task_done()  # Equilibra el put del evento descartado.
         import heapq
         heapq.heapify(internal)
         self._dropped_count += 1

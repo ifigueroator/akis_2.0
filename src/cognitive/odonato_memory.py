@@ -1,6 +1,8 @@
 """Cliente cognitivo y de memoria semántica 1536D hacia Odonato (sin alterar odonato_db)."""
 
 from typing import Any, Dict, List, Optional, Sequence
+from datetime import datetime, timezone
+import json
 import asyncpg
 import httpx
 import numpy as np
@@ -10,12 +12,23 @@ from src.core.logging import get_logger
 logger = get_logger("cognitive.odonato_memory")
 
 
+def _memory_is_current(row: Dict[str, Any]) -> bool:
+    meta = row.get("metadata") or {}
+    try:
+        if isinstance(meta, str):
+            meta = json.loads(meta)
+        expires = meta.get("expires_at")
+        return not expires or datetime.fromisoformat(expires) > datetime.now(timezone.utc)
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 def normalize_1536(vec: Sequence[float], expected_dim: int = 1536) -> List[float]:
     arr = np.asarray(vec, dtype=np.float32)
     if arr.shape != (expected_dim,):
         raise ValueError(f"Dimensión semántica inválida: {arr.shape} != ({expected_dim},)")
     norm = float(np.linalg.norm(arr))
-    if norm <= 1e-12:
+    if not np.isfinite(arr).all() or not np.isfinite(norm) or norm <= 1e-12:
         raise ValueError("Vector semántico nulo")
     return (arr / norm).tolist()
 
@@ -41,7 +54,7 @@ class OdonatoCognitiveClient:
 
     async def start(self) -> None:
         if self._http is None:
-            self._http = httpx.AsyncClient(base_url=self.ollama_url, timeout=self.timeout_s)
+            self._http = httpx.AsyncClient(base_url=self.ollama_url, timeout=self.timeout_s, trust_env=False)
         if self.db_dsn and self._pool is None:
             try:
                 self._pool = await asyncpg.create_pool(
@@ -148,7 +161,7 @@ class OdonatoCognitiveClient:
                 min_similarity,
                 top_k,
             )
-            return [dict(r) for r in rows]
+            return [dict(r) for r in rows if _memory_is_current(dict(r))]
 
     async def fetch_recent_memories(self, person_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         if self._pool is None:
@@ -169,4 +182,4 @@ class OdonatoCognitiveClient:
                 person_id,
                 limit,
             )
-            return [dict(r) for r in rows]
+            return [dict(r) for r in rows if _memory_is_current(dict(r))]

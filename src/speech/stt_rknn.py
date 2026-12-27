@@ -80,7 +80,7 @@ class HybridWhisperRknnSTT:
             str(self.model_dir),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         assert proc.stdout is not None
         try:
@@ -123,12 +123,15 @@ class HybridWhisperRknnSTT:
                     proc.stdin.write(struct.pack(">I", len(hdr)))
                     proc.stdin.write(hdr)
                     proc.stdin.write(audio_pcm)
-                    await proc.stdin.drain()
+                    await asyncio.wait_for(proc.stdin.drain(), timeout=self.timeout_s)
 
                     resp_raw = await asyncio.wait_for(proc.stdout.readline(), timeout=self.timeout_s)
                     resp = json.loads(resp_raw.decode("utf-8", errors="ignore"))
                     self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                     return str(resp.get("text", "")).strip()
+                except asyncio.CancelledError:
+                    await self.stop()
+                    raise
                 except Exception as exc:
                     logger.warning(f"Fallo STT NPU RKNN, usando respaldo CPU: {exc}")
                     await self.stop()
