@@ -772,6 +772,7 @@ class AkisInteractiveCoordinator:
                 response_source=self._last_response_source,
                 feedback_state=self._last_feedback_state,
                 proactive_enabled=self.proactive.enabled,
+                remote_in_use=self.is_tablet_mode(),
                 gallery_image_path=(
                     self._gallery_files[self._gallery_idx]
                     if (self._gallery_files and 0 <= self._gallery_idx < len(self._gallery_files))
@@ -1324,7 +1325,7 @@ class AkisInteractiveCoordinator:
     async def process_tablet_frame(self, jpeg_bytes: bytes) -> Dict[str, Any]:
         """Procesa un fotograma JPEG enviado desde la cámara de la tablet usando el pipeline biométrico."""
         import io
-        from PIL import Image
+        from PIL import Image, ImageOps
 
         self._tablet_last_seen = time.monotonic()
         self._tablet_last_jpeg = jpeg_bytes
@@ -1340,7 +1341,8 @@ class AkisInteractiveCoordinator:
             }
 
         def _decode_rgb() -> tuple[bytes, int, int]:
-            img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB").resize((640, 480))
+            img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+            img = ImageOps.pad(img, (640, 480), color=(0, 0, 0))
             return img.tobytes(), 640, 480
 
         try:
@@ -1349,7 +1351,7 @@ class AkisInteractiveCoordinator:
             raise ValueError(f"Imagen JPEG inválida: {exc}")
 
         dets = await asyncio.to_thread(self.detector.detect, rgb_bytes, width, height)
-        if not dets or dets[0].confidence < 0.75:
+        if not dets or dets[0].confidence < 0.70:
             if self.sessions.current_session() is not None:
                 self._tablet_no_face_streak += 1
                 if self._tablet_no_face_streak >= 5:
@@ -1366,9 +1368,15 @@ class AkisInteractiveCoordinator:
         self._tablet_no_face_streak = 0
         det = dets[0]
         q = self.quality.assess(rgb_bytes, width, height, det.bbox)
-        if q.passed and self.liveness.evaluate_sync(rgb_bytes, width, height, det) and self.face_extractor and self.face_extractor.is_ready:
+        if not q.passed:
+            logger.debug(f"Visión tablet: calidad insuficiente ({q.reason})")
+        elif not self.liveness.evaluate_sync(rgb_bytes, width, height, det):
+            logger.debug("Visión tablet: liveness no superado")
+        elif self.face_extractor and self.face_extractor.is_ready:
             emb = await self.face_extractor.extract(rgb_bytes, width, height)
-            if emb is not None:
+            if emb is None:
+                logger.info(f"Visión tablet: rostro conf={det.confidence:.2f} pero face_api no extrajo descriptor")
+            else:
                 gallery = await self.cache.load_active_gallery()
                 decision = self.matcher.identify(emb, gallery, quality_ok=True, liveness_verified=True)
                 prev_sess = self.sessions.current_session()
@@ -1380,6 +1388,8 @@ class AkisInteractiveCoordinator:
                             await self._update_display(DisplayMode.IDLE, f"Hola {sess.display_name}")
                     else:
                         self.sessions.refresh_current()
+                else:
+                    logger.info(f"Visión tablet: sin coincidencia ({decision.state.value}, score={decision.score})")
 
         sess = self.sessions.current_session()
         return {

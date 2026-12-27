@@ -91,6 +91,7 @@ class DisplayState:
     response_source: str = ""
     feedback_state: str = ""
     proactive_enabled: bool = False
+    remote_in_use: bool = False
     gallery_image_path: Optional[str] = None
     gallery_index: int = 0
     gallery_total: int = 0

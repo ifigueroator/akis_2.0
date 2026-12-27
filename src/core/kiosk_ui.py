@@ -140,6 +140,20 @@ KIOSK_HTML = r"""<!DOCTYPE html>
   .btn.danger { background: rgba(239,68,68,0.22); border-color: var(--red); color: #fecaca; }
   .btn.primary { background: rgba(34,211,238,0.18); border-color: var(--cyan); color: #a5f3fc; }
 
+  .periph-switch {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+    background: var(--bg); border: 1px solid var(--border);
+    border-radius: 14px; padding: 4px; min-height: 54px;
+  }
+  .sw-opt {
+    border: none; border-radius: 10px; background: transparent; color: var(--muted);
+    font-size: 14px; font-weight: 800; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background .2s ease, color .2s ease;
+  }
+  .sw-opt.active-radxa { background: rgba(34,211,238,0.22); color: #67e8f9; border: 1px solid var(--cyan); }
+  .sw-opt.active-tablet { background: rgba(34,197,94,0.24); color: #bbf7d0; border: 1px solid var(--green); }
+
   .chat-form { display: flex; gap: 8px; }
   .chat-input {
     flex: 1; background: var(--bg); border: 1px solid var(--border); color: var(--text);
@@ -235,7 +249,10 @@ KIOSK_HTML = r"""<!DOCTYPE html>
         <div class="toggle-grid">
           <button id="btnProactive" class="btn active-off" onclick="toggleProactive()">🤖 Proactivo: OFF</button>
           <button id="btnOdonatoDirect" class="btn active-off" onclick="toggleOdonatoDirect()">🧠 Odonato directo: OFF</button>
-          <button id="btnPeripherals" class="btn active-off" onclick="toggleTabletPeripherals()">📱 Periféricos: RADXA</button>
+          <div class="periph-switch" role="group" aria-label="Selector de periféricos">
+            <button id="swRadxa" class="sw-opt active-radxa" onclick="setPeripheralsMode(false)">🖥️ RADXA</button>
+            <button id="swTablet" class="sw-opt" onclick="setPeripheralsMode(true)">📱 TABLET</button>
+          </div>
           <button id="btnTalkTablet" class="btn primary" onclick="manualTalkTrigger()" disabled style="opacity:0.45">🎙️ Hablar (Tablet)</button>
         </div>
       </div>
@@ -434,11 +451,12 @@ function renderState(data) {
   oBtn.textContent = "🧠 Odonato directo: " + (oOn ? "ON" : "OFF");
   oBtn.className = "btn " + (oOn ? "active-on" : "active-off");
 
-  const pPer = document.getElementById("btnPeripherals");
+  const swR = document.getElementById("swRadxa");
+  const swT = document.getElementById("swTablet");
   const tBtn = document.getElementById("btnTalkTablet");
   const tMode = tabletActive || !!k.tablet_mode;
-  pPer.textContent = "📱 Periféricos: " + (tMode ? "TABLET" : "RADXA");
-  pPer.className = "btn " + (tMode ? "active-on" : "active-off");
+  swR.className = "sw-opt" + (!tMode ? " active-radxa" : "");
+  swT.className = "sw-opt" + (tMode ? " active-tablet" : "");
   tBtn.disabled = !tabletActive;
   tBtn.style.opacity = tabletActive ? "1" : "0.45";
 }
@@ -580,19 +598,36 @@ function manualTalkTrigger() {
 }
 
 async function sendTabletFrame() {
-  if (!tabletActive || !tabletVideo.videoWidth) return;
+  if (!tabletActive || !tabletVideo.videoWidth || !tabletVideo.videoHeight) return;
+  const maxDim = 640;
+  const scale = Math.min(1, maxDim / Math.max(tabletVideo.videoWidth, tabletVideo.videoHeight));
+  const w = Math.max(160, Math.round(tabletVideo.videoWidth * scale));
+  const h = Math.max(120, Math.round(tabletVideo.videoHeight * scale));
+  if (tabletCanvas.width !== w || tabletCanvas.height !== h) {
+    tabletCanvas.width = w;
+    tabletCanvas.height = h;
+  }
   const ctx = tabletCanvas.getContext("2d");
-  ctx.drawImage(tabletVideo, 0, 0, tabletCanvas.width, tabletCanvas.height);
+  ctx.drawImage(tabletVideo, 0, 0, w, h);
   tabletCanvas.toBlob(async (blob) => {
     if (!blob || !tabletActive) return;
     try {
-      await apiFetch("/akis/vision/frame", {
+      const res = await apiFetch("/akis/vision/frame", {
         method: "POST",
         headers: { "Content-Type": "image/jpeg" },
         body: blob
       });
+      const data = await res.json();
+      if (data.user_label) {
+        document.getElementById("userLabel").textContent = data.user_label;
+      }
     } catch (e) {}
-  }, "image/jpeg", 0.78);
+  }, "image/jpeg", 0.85);
+}
+
+async function setPeripheralsMode(useTablet) {
+  if (useTablet === tabletActive) return;
+  await toggleTabletPeripherals();
 }
 
 async function toggleTabletPeripherals() {

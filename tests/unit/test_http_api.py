@@ -101,6 +101,8 @@ def test_tft_renderer_with_wifi_bars() -> None:
                 wifi_connected=conn,
                 wifi_ssid="WiFi_Mesh-585837" if conn else "",
                 wifi_signal=sig,
+                remote_in_use=not conn,
+                user_label="Iván",
             )
         )
         assert len(buf) == 480 * 320 * 3

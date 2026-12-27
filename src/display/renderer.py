@@ -356,4 +356,29 @@ class AccessibleUIRenderer:
         self._draw_centered_text(draw, (148, 260, 188, 300), f"{vol}%", self._font_sm, (80, 228, 255))
         draw.rounded_rectangle([(190, bar_y1), (206, bar_y2)], radius=3, fill=(32, 48, 64))
 
+        if state.remote_in_use:
+            draw.rounded_rectangle(
+                [(56, 88), (424, 232)],
+                radius=16,
+                fill=(12, 24, 38),
+                outline=(245, 180, 50),
+                width=3,
+            )
+            self._draw_centered_text(draw, (64, 106, 416, 144), "EN USO REMOTO", self._font_lg, (255, 220, 120))
+            self._draw_centered_text(
+                draw,
+                (64, 150, 416, 180),
+                "Controlado desde Tablet",
+                self._font_sm,
+                (148, 238, 252),
+            )
+            if state.user_label:
+                self._draw_centered_text(
+                    draw,
+                    (64, 186, 416, 214),
+                    f"Usuario: {state.user_label[:22]}",
+                    self._font_xs,
+                    (208, 224, 238),
+                )
+
         return img.tobytes()
