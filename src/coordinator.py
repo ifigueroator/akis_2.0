@@ -1352,6 +1352,7 @@ class AkisInteractiveCoordinator:
 
         dets = await asyncio.to_thread(self.detector.detect, rgb_bytes, width, height)
         if not dets or dets[0].confidence < 0.70:
+            logger.info(f"Visión tablet: sin rostro válido (dets={len(dets)}, conf={dets[0].confidence if dets else 0:.2f})")
             if self.sessions.current_session() is not None:
                 self._tablet_no_face_streak += 1
                 if self._tablet_no_face_streak >= 5:
@@ -1369,9 +1370,9 @@ class AkisInteractiveCoordinator:
         det = dets[0]
         q = self.quality.assess(rgb_bytes, width, height, det.bbox)
         if not q.passed:
-            logger.debug(f"Visión tablet: calidad insuficiente ({q.reason})")
+            logger.info(f"Visión tablet: calidad insuficiente ({q.reason})")
         elif not self.liveness.evaluate_sync(rgb_bytes, width, height, det):
-            logger.debug("Visión tablet: liveness no superado")
+            logger.info("Visión tablet: liveness no superado")
         elif self.face_extractor and self.face_extractor.is_ready:
             emb = await self.face_extractor.extract(rgb_bytes, width, height)
             if emb is None:

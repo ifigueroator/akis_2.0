@@ -216,6 +216,7 @@ class AkisCacheDB:
         await self._ensure_column("local_reminders", "delivery_attempts", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("local_reminders", "last_error", "TEXT")
         await self._ensure_column("local_reminders", "last_attempt_date", "TEXT")
+        await self._ensure_column("response_feedback", "image_path", "TEXT NOT NULL DEFAULT ''")
         await self.conn.executescript("""
             CREATE INDEX IF NOT EXISTS idx_enc_user ON user_face_encodings(user_id);
             CREATE INDEX IF NOT EXISTS idx_mem_user_date ON robot_memories(user_id, created_at);
