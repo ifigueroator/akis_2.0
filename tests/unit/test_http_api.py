@@ -87,3 +87,21 @@ def test_kiosk_ui_action_and_photos(tmp_path) -> None:
 
     assert client.get("/akis/photos/..%2F..%2Fetc%2Fpasswd?token=secret-123").status_code == 404
 
+
+def test_tft_renderer_with_wifi_bars() -> None:
+    from src.display.renderer import DisplayRenderer
+    from src.interfaces.display import DisplayMode, DisplayState
+
+    renderer = DisplayRenderer()
+    for sig, conn in ((100, True), (55, True), (15, True), (0, False)):
+        buf = renderer.render_rgb888(
+            DisplayState(
+                mode=DisplayMode.IDLE,
+                title="AKIS 2.0",
+                wifi_connected=conn,
+                wifi_ssid="WiFi_Mesh-585837" if conn else "",
+                wifi_signal=sig,
+            )
+        )
+        assert len(buf) == 480 * 320 * 3
+

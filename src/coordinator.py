@@ -127,6 +127,10 @@ class AkisInteractiveCoordinator:
         self._bt_name = "EC713"
         self._bt_connected = False
         self._bt_last_check = 0.0
+        self._wifi_connected = False
+        self._wifi_ssid = ""
+        self._wifi_signal = 0
+        self._wifi_last_check = 0.0
         self._volume_percent: int = 25
         self._shutdown_confirm_until: float = 0.0
         self._shutdown_reset_task: Optional[asyncio.Task[None]] = None
@@ -688,8 +692,47 @@ class AkisInteractiveCoordinator:
         except Exception:
             self._bt_connected = False
 
+    async def _refresh_wifi_status(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._wifi_last_check) < 15.0:
+            return
+        self._wifi_last_check = now
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "nmcli",
+                "-t",
+                "-f",
+                "ACTIVE,SSID,SIGNAL",
+                "dev",
+                "wifi",
+                "list",
+                "--rescan",
+                "no",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            txt = stdout.decode("utf-8", errors="ignore")
+            for line in txt.splitlines():
+                if line.startswith("yes:"):
+                    rest = line[4:]
+                    ssid_part, _, sig_part = rest.rpartition(":")
+                    self._wifi_connected = True
+                    self._wifi_ssid = ssid_part or "Wi-Fi"
+                    try:
+                        self._wifi_signal = max(0, min(100, int(sig_part.strip())))
+                    except ValueError:
+                        self._wifi_signal = 0
+                    return
+            self._wifi_connected = False
+            self._wifi_ssid = ""
+            self._wifi_signal = 0
+        except Exception:
+            pass
+
     async def _update_display(self, mode: DisplayMode, subtitle: str) -> None:
         await self._refresh_bt_status()
+        await self._refresh_wifi_status()
         sess = self.sessions.current_session()
         if sess and sess.person_id:
             pending_count = len(
@@ -716,6 +759,9 @@ class AkisInteractiveCoordinator:
                 pending_queries=pending_count,
                 bt_speaker_connected=self._bt_connected,
                 bt_speaker_name=self._bt_name,
+                wifi_connected=self._wifi_connected,
+                wifi_ssid=self._wifi_ssid,
+                wifi_signal=self._wifi_signal,
                 volume_percent=self._volume_percent,
                 shutdown_confirm=(time.monotonic() < self._shutdown_confirm_until),
                 response_source=self._last_response_source,
@@ -1175,6 +1221,9 @@ class AkisInteractiveCoordinator:
             "user_label": user_label,
             "bt_speaker_connected": self._bt_connected,
             "bt_speaker_name": self._bt_name,
+            "wifi_connected": self._wifi_connected,
+            "wifi_ssid": self._wifi_ssid,
+            "wifi_signal": self._wifi_signal,
             "volume_percent": self._volume_percent,
             "response_source": self._last_response_source,
             "feedback_state": self._last_feedback_state,

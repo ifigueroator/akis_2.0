@@ -83,6 +83,9 @@ class DisplayState:
     pending_queries: int = 0
     bt_speaker_connected: bool = False
     bt_speaker_name: str = ""
+    wifi_connected: bool = False
+    wifi_ssid: str = ""
+    wifi_signal: int = 0
     volume_percent: int = 25
     shutdown_confirm: bool = False
     response_source: str = ""

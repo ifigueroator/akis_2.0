@@ -151,6 +151,32 @@ class AccessibleUIRenderer:
         draw.line([(x + 3, y), (x + 7, y + 3), (x, y + 9)], fill=col, width=1)
         draw.line([(x + 3, y + 12), (x + 7, y + 9), (x, y + 3)], fill=col, width=1)
 
+    def _draw_wifi_bars(
+        self,
+        draw: ImageDraw.ImageDraw,
+        x: int,
+        y: int,
+        signal: int,
+        connected: bool,
+    ) -> None:
+        bars = 0
+        if connected:
+            if signal >= 75:
+                bars = 4
+            elif signal >= 50:
+                bars = 3
+            elif signal >= 25:
+                bars = 2
+            elif signal > 0:
+                bars = 1
+        heights = (4, 7, 10, 13)
+        base_y = y + 13
+        for idx, h in enumerate(heights):
+            bx = x + idx * 4
+            active = connected and (idx < bars)
+            col = (85, 228, 250) if active else ((120, 65, 65) if not connected else (45, 70, 88))
+            draw.rectangle([(bx, base_y - h), (bx + 2, base_y)], fill=col)
+
     def _draw_thumb_icon(self, draw: ImageDraw.ImageDraw, cx: int, cy: int, up: bool, col: Tuple[int, int, int]) -> None:
         if up:
             # Puño + pulgar arriba
@@ -202,15 +228,26 @@ class AccessibleUIRenderer:
         draw = ImageDraw.Draw(img)
 
         # Título superior
-        draw.text((31, 11), state.title[:18], fill=(242, 248, 252), font=self._font_btn)
+        draw.text((20, 11), state.title[:10], fill=(242, 248, 252), font=self._font_btn)
+
+        # Pastilla Wi-Fi con barras de señal + SSID
+        if state.wifi_connected:
+            wifi_text = (state.wifi_ssid or "Wi-Fi")[:12]
+            draw.rounded_rectangle([(104, 8), (236, 32)], radius=12, fill=(11, 36, 46), outline=(42, 138, 158), width=1)
+            self._draw_wifi_bars(draw, 113, 13, state.wifi_signal, True)
+            draw.text((133, 12), wifi_text, fill=(148, 238, 252), font=self._font_xs)
+        else:
+            draw.rounded_rectangle([(104, 8), (236, 32)], radius=12, fill=(44, 22, 22), outline=(170, 82, 72), width=1)
+            self._draw_wifi_bars(draw, 113, 13, 0, False)
+            draw.text((133, 12), "WiFi: Off", fill=(255, 185, 155), font=self._font_xs)
 
         # Identificador de quién responde (IA: RADXA vs IA: ODONATO)
         if state.response_source in ("odonato", "delegated_async"):
-            draw.rounded_rectangle([(178, 8), (312, 32)], radius=12, fill=(38, 28, 72), outline=(129, 140, 248), width=1)
-            self._draw_centered_text(draw, (178, 8, 312, 32), "IA: ODONATO", self._font_xs, (199, 210, 254))
+            draw.rounded_rectangle([(242, 8), (340, 32)], radius=12, fill=(38, 28, 72), outline=(129, 140, 248), width=1)
+            self._draw_centered_text(draw, (242, 8, 340, 32), "IA: ODONATO", self._font_xs, (199, 210, 254))
         elif state.response_source == "local":
-            draw.rounded_rectangle([(178, 8), (312, 32)], radius=12, fill=(14, 48, 42), outline=(52, 211, 153), width=1)
-            self._draw_centered_text(draw, (178, 8, 312, 32), "IA: RADXA", self._font_xs, (167, 243, 208))
+            draw.rounded_rectangle([(242, 8), (340, 32)], radius=12, fill=(14, 48, 42), outline=(52, 211, 153), width=1)
+            self._draw_centered_text(draw, (242, 8, 340, 32), "IA: RADXA", self._font_xs, (167, 243, 208))
 
         # Pastilla Bluetooth en esquina superior derecha
         if state.bt_speaker_connected:

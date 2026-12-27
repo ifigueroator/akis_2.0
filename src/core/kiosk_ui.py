@@ -191,6 +191,15 @@ KIOSK_HTML = r"""<!DOCTYPE html>
       <span id="tempBadge" class="badge">-- °C</span>
     </div>
     <div class="badges">
+      <span id="wifiBadge" class="badge">
+        <svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true">
+          <rect id="wifiBar1" x="0" y="10" width="3" height="4" rx="1" fill="#64748b"/>
+          <rect id="wifiBar2" x="5" y="7" width="3" height="7" rx="1" fill="#64748b"/>
+          <rect id="wifiBar3" x="10" y="4" width="3" height="10" rx="1" fill="#64748b"/>
+          <rect id="wifiBar4" x="15" y="0" width="3" height="14" rx="1" fill="#64748b"/>
+        </svg>
+        <span id="wifiText">WiFi: --</span>
+      </span>
       <span id="btBadge" class="badge">BT: --</span>
       <span id="sourceBadge" class="badge purple">IA: --</span>
       <span id="odoBadge" class="badge">Odonato: --</span>
@@ -332,6 +341,31 @@ function renderState(data) {
 
   const temp = tel.max_temp_c != null ? tel.max_temp_c.toFixed(1) + " °C" : "-- °C";
   document.getElementById("tempBadge").textContent = temp;
+
+  const wifiEl = document.getElementById("wifiBadge");
+  const wifiTxt = document.getElementById("wifiText");
+  const wOn = !!k.wifi_connected;
+  const wSig = k.wifi_signal != null ? k.wifi_signal : 0;
+  let wBars = 0;
+  if (wOn) {
+    if (wSig >= 75) wBars = 4;
+    else if (wSig >= 50) wBars = 3;
+    else if (wSig >= 25) wBars = 2;
+    else if (wSig > 0) wBars = 1;
+  }
+  for (let i = 1; i <= 4; i++) {
+    const bar = document.getElementById("wifiBar" + i);
+    if (bar) {
+      bar.setAttribute("fill", (wOn && i <= wBars) ? "#22d3ee" : (wOn ? "#334155" : "#7f1d1d"));
+    }
+  }
+  if (wOn) {
+    wifiTxt.textContent = (k.wifi_ssid || "Wi-Fi") + " (" + wSig + "%)";
+    wifiEl.className = "badge cyan";
+  } else {
+    wifiTxt.textContent = "Sin Wi-Fi";
+    wifiEl.className = "badge warn";
+  }
 
   const btEl = document.getElementById("btBadge");
   if (k.bt_speaker_connected) {
