@@ -89,10 +89,10 @@ def test_kiosk_ui_action_and_photos(tmp_path) -> None:
 
 
 def test_tft_renderer_with_wifi_bars() -> None:
-    from src.display.renderer import DisplayRenderer
+    from src.display.renderer import AccessibleUIRenderer
     from src.interfaces.display import DisplayMode, DisplayState
 
-    renderer = DisplayRenderer()
+    renderer = AccessibleUIRenderer()
     for sig, conn in ((100, True), (55, True), (15, True), (0, False)):
         buf = renderer.render_rgb888(
             DisplayState(
