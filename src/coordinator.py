@@ -50,7 +50,7 @@ _PROACTIVE_OFF_RE = re.compile(
     re.IGNORECASE,
 )
 _VISION_QUERY_RE = re.compile(
-    r"(?:qu[eé]\s+(?:tengo\s+en\s+(?:la|mi|las|mis)\s+manos?|ves(?:\s+frente)?|objeto|es\s+esto|te\s+(?:muestro|estoy\s+mostrando)|dice\s+(?:este|el)\s+(?:papel|texto|frasco|cartel))|mira\s+frente\s+a\s+ti|describe\s+lo\s+que\s+ves|lee\s+(?:este|el)\s+(?:papel|texto))",
+    r"(?:qu[eé]\s+(?:tengo\s+(?:atr[aá]s|detr[aá]s|en\s+(?:la|mi|las|mis)\s+manos?)|hay\s+(?:atr[aá]s|detr[aá]s|frente)|ves(?:\s+frente)?|est[aá]s\s+(?:viendo|mirando)|objeto|es\s+esto|te\s+(?:muestro|estoy\s+mostrando)|dice\s+(?:este|el)\s+(?:papel|texto|frasco|cartel))|mira\s+(?:frente\s+a\s+ti|atr[aá]s|detr[aá]s)|descr[ií]be(?:me)?(?:\s+lo\s+que\s+ves)?|lee\s+(?:este|el)\s+(?:papel|texto))",
     re.IGNORECASE,
 )
 _VERIFY_ID_RE = re.compile(
@@ -376,7 +376,7 @@ class AkisInteractiveCoordinator:
                 task_id = None
                 if speak and self.voice is not None:
                     await self._speak_sentences(reply)
-            elif use_live_camera_session and _VISION_QUERY_RE.search(clean_q):
+            elif (use_live_camera_session or self.is_tablet_mode()) and _VISION_QUERY_RE.search(clean_q):
                 await self._update_display(DisplayMode.VISION, "Analizando imagen...")
                 cap = await self._capture_and_save_vision_frame()
                 if cap is None:
@@ -509,7 +509,7 @@ class AkisInteractiveCoordinator:
                 source = result.source
                 task_id = result.remote_task_id
 
-            if not (use_live_camera_session and _VISION_QUERY_RE.search(clean_q)):
+            if not ((use_live_camera_session or self.is_tablet_mode()) and _VISION_QUERY_RE.search(clean_q)):
                 self._last_turn_image_path = ""
             self._last_response_source = source
             self._last_feedback_state = ""
@@ -1389,7 +1389,7 @@ class AkisInteractiveCoordinator:
         det = dets[0]
         q = self.quality.assess(rgb_bytes, width, height, det.bbox)
         if not q.passed:
-            logger.info(f"Visión tablet: calidad insuficiente ({q.reason})")
+            logger.info(f"Visión tablet: calidad insuficiente ({q})")
         elif not self.liveness.evaluate_sync(rgb_bytes, width, height, det):
             logger.info("Visión tablet: liveness no superado")
         elif self.face_extractor and self.face_extractor.is_ready:
