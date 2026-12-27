@@ -244,12 +244,13 @@ class RkllmLocalClient:
 
     async def stop(self) -> None:
         self._ready = False
-        if self._lib and self._handle.value:
-            try:
-                self._lib.rkllm_destroy(self._handle)
-            except Exception:
-                pass
-            self._handle = ctypes.c_void_p()
+        async with self._lock:
+            if self._lib and self._handle.value:
+                try:
+                    await asyncio.to_thread(self._lib.rkllm_destroy, self._handle)
+                except Exception:
+                    pass
+                self._handle = ctypes.c_void_p()
         if self.fallback_client is not None:
             stop_fn = getattr(self.fallback_client, "stop", None)
             if callable(stop_fn):
@@ -264,10 +265,10 @@ class RkllmLocalClient:
 
     def _run_sync(self, request: AIRequest) -> int:
         assert self._lib is not None
-        sys_txt = request.system_prompt or "Responde en español de forma breve y clara."
+        sys_txt = _clean_rkllm_chunk(request.system_prompt or "Responde en español de forma breve y clara.")
         prompt = (
             f"<|im_start|>system\n{sys_txt}<|im_end|>\n"
-            f"<|im_start|>user\n{request.prompt}<|im_end|>\n"
+            f"<|im_start|>user\n{_clean_rkllm_chunk(request.prompt)}<|im_end|>\n"
             "<|im_start|>assistant\n"
         )
         rk_input = _RKLLMInput()
@@ -298,10 +299,13 @@ class RkllmLocalClient:
             t0 = time.perf_counter()
             chunks: List[str] = []
             self._token_sink = chunks.append
+            native = asyncio.create_task(asyncio.to_thread(self._run_sync, request))
             try:
-                ret = await asyncio.to_thread(self._run_sync, request)
+                ret = await asyncio.shield(native)
             finally:
                 self._token_sink = None
+                if not native.done():
+                    await asyncio.shield(native)
             if ret != 0:
                 if self.fallback_client is not None:
                     return await self.fallback_client.generate(request)
@@ -349,9 +353,11 @@ class RkllmLocalClient:
                     if item is None:
                         break
                     yield item
-                ret = await run_task
+                ret = await asyncio.shield(run_task)
                 if ret != 0:
                     raise DependencyUnavailableError(f"rkllm_run error {ret}", dependency="local_rkllm")
             finally:
                 self._token_sink = None
+                if not run_task.done():
+                    await asyncio.shield(run_task)
 

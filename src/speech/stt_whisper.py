@@ -54,6 +54,11 @@ class WhisperCliSTT:
         )
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.timeout_s)
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
         except asyncio.TimeoutError as exc:
             proc.kill()
             await proc.wait()

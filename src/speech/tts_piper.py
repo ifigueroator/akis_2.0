@@ -154,7 +154,7 @@ class PiperTTS:
             str(self.model_path),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         assert proc.stdout is not None
         try:
@@ -185,12 +185,15 @@ class PiperTTS:
             try:
                 payload = (json.dumps({"text": clean_text}, ensure_ascii=False) + "\n").encode("utf-8")
                 proc.stdin.write(payload)
-                await proc.stdin.drain()
+                await asyncio.wait_for(proc.stdin.drain(), timeout=self.timeout_s)
                 header = await asyncio.wait_for(proc.stdout.readexactly(4), timeout=self.timeout_s)
                 (pcm_len,) = struct.unpack(">I", header)
-                if pcm_len == 0:
-                    return b""
+                if not 0 < pcm_len <= 16 * 1024 * 1024:
+                    raise ValueError("Longitud PCM inválida")
                 return await asyncio.wait_for(proc.stdout.readexactly(pcm_len), timeout=self.timeout_s)
+            except asyncio.CancelledError:
+                await self._kill_worker()
+                raise
             except Exception as exc:
                 logger.warning(f"Error en worker Piper persistente, reiniciando/respaldo CLI: {exc}")
                 await self._kill_worker()
@@ -229,7 +232,7 @@ class PiperTTS:
         self._piper_proc = proc
         try:
             stdout, stderr = await asyncio.wait_for(
-                proc.communicate(input=(text.strip() + "\n").encode("utf-8")),
+                proc.communicate(input=(clean_text + "\n").encode("utf-8")),
                 timeout=self.timeout_s,
             )
             self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -237,6 +240,9 @@ class PiperTTS:
                 raise RuntimeError(f"piper fallo ({proc.returncode}): {stderr.decode('utf-8', errors='ignore')}")
             return stdout
         finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
             self._piper_proc = None
 
     async def _play_pcm(self, raw_audio: bytes, sample_rate: int) -> None:
@@ -270,7 +276,7 @@ class PiperTTS:
                 if stdin_pipe is not None:
                     try:
                         stdin_pipe.write(raw_audio)
-                        await stdin_pipe.drain()
+                        await asyncio.wait_for(stdin_pipe.drain(), timeout=play_timeout)
                     except (BrokenPipeError, ConnectionResetError):
                         pass
                     finally:
@@ -306,12 +312,15 @@ class PiperTTS:
                         pass
                 self._aplay_proc = None
                 raise
-            if aplay.returncode == 0 or not self._speaking:
+            if aplay.returncode == 0:
+                return
+            if not self._speaking and self._aplay_proc is None:
                 return
             err_txt = stderr.decode("utf-8", errors="ignore").strip()
             logger.warning(f"aplay fallo en {dev} ({aplay.returncode}): {err_txt}")
             if idx == 0 and dev == self.playback_device:
                 await asyncio.sleep(0.15)
+        raise RuntimeError("No se pudo reproducir audio en ningún dispositivo ALSA")
 
     async def play_raw(self, raw_audio: bytes, sample_rate: int = 16000) -> None:
         """Reproduce PCM16 crudo de forma inmediata (ej. tono de confirmación)."""
