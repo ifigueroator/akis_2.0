@@ -602,7 +602,14 @@ async function toggleTabletPeripherals() {
     return;
   }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    alert("Tu navegador bloqueó cámara/micrófono. Asegúrate de abrir la página por HTTPS.");
+    if (window.location.protocol === "http:") {
+      const target = "https://" + window.location.hostname + ":8443/kiosk?token=" + encodeURIComponent(getToken());
+      if (window.confirm("Para usar cámara y micrófono de la tablet se requiere HTTPS. ¿Abrir ahora " + target + "?")) {
+        window.location.href = target;
+      }
+      return;
+    }
+    alert("Tu navegador bloqueó cámara/micrófono. Asegúrate de abrir la página por HTTPS en el puerto 8443.");
     return;
   }
   try {

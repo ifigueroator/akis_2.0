@@ -385,15 +385,24 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
             tablet_frame_fn=coordinator.process_tablet_frame,
             tablet_audio_fn=coordinator.process_tablet_audio,
         )
+        uv_config = uvicorn.Config(app, host=cfg.akis_http_host, port=cfg.akis_http_port, log_level="warning")
+        server = uvicorn.Server(uv_config)
+
         ssl_cert = Path(os.getenv("AKIS_SSL_CERT", "data/certs/akis.crt"))
         ssl_key = Path(os.getenv("AKIS_SSL_KEY", "data/certs/akis.key"))
-        uv_kwargs = {"host": cfg.akis_http_host, "port": cfg.akis_http_port, "log_level": "warning"}
+        https_port = int(os.getenv("AKIS_HTTPS_PORT", "8443"))
+        ssl_server: Optional[uvicorn.Server] = None
         if ssl_cert.is_file() and ssl_key.is_file():
-            uv_kwargs["ssl_certfile"] = str(ssl_cert)
-            uv_kwargs["ssl_keyfile"] = str(ssl_key)
-            logger.info(f"API HTTP/Kiosko iniciando con HTTPS ({ssl_cert})")
-        uv_config = uvicorn.Config(app, **uv_kwargs)
-        server = uvicorn.Server(uv_config)
+            ssl_config = uvicorn.Config(
+                app,
+                host=cfg.akis_http_host,
+                port=https_port,
+                ssl_certfile=str(ssl_cert),
+                ssl_keyfile=str(ssl_key),
+                log_level="warning",
+            )
+            ssl_server = uvicorn.Server(ssl_config)
+            logger.info(f"API HTTPS/Kiosko habilitada en https://{cfg.akis_http_host}:{https_port}")
 
         stop_event = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -421,6 +430,11 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
         warmup_task = asyncio.create_task(local_ollama.warm_up(), name="akis-ollama-warmup") if local_llm.active_device() != "npu" else None
         sync_task = asyncio.create_task(_sync_loop(), name="akis-sync-loop")
         http_task = asyncio.create_task(server.serve(), name="akis-http-server")
+        https_task = (
+            asyncio.create_task(ssl_server.serve(), name="akis-https-server")
+            if ssl_server is not None
+            else None
+        )
         logger.info(f"AKIS 2.0 interactivo activo en http://{cfg.akis_http_host}:{cfg.akis_http_port}")
 
         stop_task = asyncio.create_task(stop_event.wait(), name="akis-stop-wait")
@@ -432,6 +446,8 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
                     raise RuntimeError("Servidor HTTP terminó inesperadamente")
         finally:
             server.should_exit = True
+            if ssl_server is not None:
+                ssl_server.should_exit = True
             stop_task.cancel()
             sync_task.cancel()
             if warmup_task is not None:
@@ -439,6 +455,8 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
             await asyncio.gather(stop_task, sync_task, *([warmup_task] if warmup_task is not None else []), return_exceptions=True)
             try:
                 await asyncio.wait_for(http_task, timeout=cfg.akis_shutdown_timeout_s)
+                if https_task is not None:
+                    await asyncio.wait_for(https_task, timeout=cfg.akis_shutdown_timeout_s)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 pass
             for sig in (signal.SIGINT, signal.SIGTERM):
