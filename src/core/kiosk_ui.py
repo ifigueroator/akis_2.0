@@ -330,6 +330,8 @@ let tabletHeartbeatTimer = null;
 let tabletAudioCtx = null;
 let tabletProcessor = null;
 let tabletPlayingAudio = false;
+let tabletFetchingAudio = false;
+let tabletMuteUntil = 0;
 let tabletManualListening = false;
 let tabletPcmChunks = [];
 let tabletSpeaking = false;
@@ -537,13 +539,20 @@ function playBase64Wav(b64) {
     tabletPlayingAudio = true;
     tabletSpeaking = false;
     tabletPcmChunks = [];
+    if (tabletAudioCtx && tabletAudioCtx.state === "running") {
+      tabletAudioCtx.suspend().catch(() => {});
+    }
     const audio = new Audio("data:audio/wav;base64," + b64);
     const done = () => {
+      tabletMuteUntil = Date.now() + 900;
       setTimeout(() => {
         tabletPlayingAudio = false;
         tabletSpeaking = false;
         tabletPcmChunks = [];
-      }, 600);
+        if (tabletActive && tabletAudioCtx && tabletAudioCtx.state === "suspended") {
+          tabletAudioCtx.resume().catch(() => {});
+        }
+      }, 900);
     };
     audio.onended = done;
     audio.onerror = done;
@@ -574,7 +583,7 @@ function downsampleTo16k(float32Arr, inRate) {
 }
 
 async function flushTabletAudio() {
-  if (!tabletPcmChunks.length) return;
+  if (!tabletPcmChunks.length || tabletFetchingAudio) return;
   const chunks = tabletPcmChunks;
   tabletPcmChunks = [];
   let total = 0;
@@ -583,6 +592,7 @@ async function flushTabletAudio() {
   const merged = new Int16Array(total);
   let off = 0;
   for (const c of chunks) { merged.set(c, off); off += c.length; }
+  tabletFetchingAudio = true;
   document.getElementById("modeTitle").textContent = "PENSANDO...";
   try {
     const res = await apiFetch("/akis/audio?sample_rate=16000", {
@@ -595,6 +605,8 @@ async function flushTabletAudio() {
     await refreshStatus();
   } catch (e) {
     console.error("Error audio tablet:", e);
+  } finally {
+    tabletFetchingAudio = false;
   }
 }
 
@@ -700,7 +712,7 @@ async function toggleTabletPeripherals() {
     tabletProcessor.onaudioprocess = (ev) => {
       const out = ev.outputBuffer.getChannelData(0);
       if (out) out.fill(0);
-      if (!tabletActive || tabletPlayingAudio) return;
+      if (!tabletActive || tabletPlayingAudio || tabletFetchingAudio || Date.now() < tabletMuteUntil) return;
       const input = ev.inputBuffer.getChannelData(0);
       let sum = 0;
       for (let i = 0; i < input.length; i++) sum += input[i] * input[i];

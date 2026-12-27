@@ -140,6 +140,8 @@ class AkisInteractiveCoordinator:
         self._tablet_last_jpeg: Optional[bytes] = None
         self._tablet_last_jpeg_ts: float = 0.0
         self._tablet_no_face_streak: int = 0
+        self._tablet_last_reply_norm: str = ""
+        self._tablet_last_reply_ts: float = 0.0
         self._volume_percent: int = 25
         self._shutdown_confirm_until: float = 0.0
         self._shutdown_reset_task: Optional[asyncio.Task[None]] = None
@@ -1346,6 +1348,10 @@ class AkisInteractiveCoordinator:
             await self.set_tablet_mode(True)
 
         if self._turn_lock.locked() or not self.detector or not self.detector.is_ready:
+            logger.info(
+                f"Visión tablet omitida (turn_locked={self._turn_lock.locked()}, "
+                f"detector_ready={bool(self.detector and self.detector.is_ready)})"
+            )
             sess = self.tablet_sessions.current_session()
             return {
                 "ok": True,
@@ -1426,6 +1432,17 @@ class AkisInteractiveCoordinator:
         if not text:
             return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
 
+        import re
+        heard_norm = re.sub(r"[^a-záéíóúñ0-9\s]", "", text.lower()).strip()
+        if (
+            self._tablet_last_reply_norm
+            and (time.monotonic() - self._tablet_last_reply_ts) <= 12.0
+            and len(heard_norm) >= 6
+            and heard_norm in self._tablet_last_reply_norm
+        ):
+            logger.info(f"Audio tablet descartado por eco propio: {text!r}")
+            return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
+
         t_sess = self.tablet_sessions.refresh_current()
         result = await self.handle_user_text(
             text,
@@ -1444,6 +1461,9 @@ class AkisInteractiveCoordinator:
                 reply = "No pude completar la consulta remota."
                 result["source"] = "local"
 
+        if reply:
+            self._tablet_last_reply_norm = re.sub(r"[^a-záéíóúñ0-9\s]", "", reply.lower()).strip()
+            self._tablet_last_reply_ts = time.monotonic()
         wav_b64 = await self.synthesize_wav_b64(reply) if reply else ""
         return {
             "ok": True,

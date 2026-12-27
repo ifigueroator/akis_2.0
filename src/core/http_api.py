@@ -49,7 +49,10 @@ def create_akis_http_app(
 
     @app.get("/kiosk", response_class=HTMLResponse)
     async def kiosk_page() -> HTMLResponse:
-        return HTMLResponse(content=KIOSK_HTML)
+        return HTMLResponse(
+            content=KIOSK_HTML,
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
 
     @app.get("/health")
     async def health() -> Dict[str, Any]:
