@@ -796,20 +796,35 @@ async function lookNow() {
 async function flipTabletCamera() {
   if (!tabletActive || !navigator.mediaDevices?.getUserMedia) return;
   const nextFacing = tabletFacingMode === "user" ? "environment" : "user";
-  try {
-    const newCam = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: nextFacing }, width: { ideal: 640 }, height: { ideal: 480 } },
-      audio: false
-    });
-    const newTrack = newCam.getVideoTracks()[0];
-    if (!newTrack) return;
-    if (tabletStream) {
-      for (const oldTr of tabletStream.getVideoTracks()) {
-        oldTr.stop();
-        tabletStream.removeTrack(oldTr);
-      }
-      tabletStream.addTrack(newTrack);
+  let currentDeviceId = "";
+  if (tabletStream) {
+    for (const oldTr of tabletStream.getVideoTracks()) {
+      currentDeviceId = oldTr.getSettings?.().deviceId || currentDeviceId;
+      oldTr.stop();
+      tabletStream.removeTrack(oldTr);
     }
+  }
+  tabletVideo.srcObject = null;
+  await new Promise((r) => setTimeout(r, 180));
+
+  let videoConstraint = { facingMode: { ideal: nextFacing }, width: { ideal: 640 }, height: { ideal: 480 } };
+  try {
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+    if (devs.length > 1) {
+      const rx = nextFacing === "environment" ? /back|rear|traser|env|0/i : /front|user|frontal|1/i;
+      const match = devs.find((d) => d.deviceId !== currentDeviceId && rx.test(d.label || ""))
+        || devs.find((d) => d.deviceId !== currentDeviceId);
+      if (match && match.deviceId) {
+        videoConstraint = { deviceId: { exact: match.deviceId }, width: { ideal: 640 }, height: { ideal: 480 } };
+      }
+    }
+  } catch (e) {}
+
+  try {
+    const newCam = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
+    const newTrack = newCam.getVideoTracks()[0];
+    if (!newTrack) throw new Error("Sin pista de video");
+    if (tabletStream) tabletStream.addTrack(newTrack);
     tabletFacingMode = nextFacing;
     tabletVideo.srcObject = tabletStream;
     if (tabletFacingMode === "environment") tabletVideo.classList.add("rear");
@@ -818,6 +833,16 @@ async function flipTabletCamera() {
     sendTabletFrame();
     refreshStatus();
   } catch (e) {
+    try {
+      const fallback = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: tabletFacingMode }, width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false
+      });
+      const fbTrack = fallback.getVideoTracks()[0];
+      if (fbTrack && tabletStream) tabletStream.addTrack(fbTrack);
+      tabletVideo.srcObject = tabletStream;
+      await tabletVideo.play();
+    } catch (_) {}
     alert("No se pudo cambiar a la cámara " + (nextFacing === "environment" ? "trasera" : "frontal") + ": " + e.message);
   }
 }
