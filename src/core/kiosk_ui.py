@@ -540,19 +540,23 @@ function playBase64Wav(b64) {
     tabletPlayingAudio = true;
     tabletSpeaking = false;
     tabletPcmChunks = [];
-    if (tabletAudioCtx && tabletAudioCtx.state === "running") {
-      tabletAudioCtx.suspend().catch(() => {});
-    }
-    const audio = new Audio("data:audio/wav;base64," + b64);
+    const binStr = atob(b64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
+    const audio = new Audio(url);
+    let settled = false;
+    const watchdog = setTimeout(() => done(), 25000);
     const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watchdog);
+      URL.revokeObjectURL(url);
       tabletMuteUntil = Date.now() + 900;
       setTimeout(() => {
         tabletPlayingAudio = false;
         tabletSpeaking = false;
         tabletPcmChunks = [];
-        if (tabletActive && tabletAudioCtx && tabletAudioCtx.state === "suspended") {
-          tabletAudioCtx.resume().catch(() => {});
-        }
       }, 900);
     };
     audio.onended = done;
