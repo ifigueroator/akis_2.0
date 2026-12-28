@@ -1,10 +1,12 @@
 """API HTTP mínima de AKIS 2.0 (/health, /kiosk, /akis/status, /akis/action, /akis/photos y /akis/chat)."""
 
+import asyncio
+import json
 from hmac import compare_digest
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from src.ai_local.telemetry import SystemTelemetryReader
@@ -34,7 +36,7 @@ def create_akis_http_app(
     photos_list_fn: Optional[Callable[[], List[str]]] = None,
     photo_path_fn: Optional[Callable[[str], Optional[Path]]] = None,
     tablet_frame_fn: Optional[Callable[[bytes], Awaitable[Dict[str, Any]]]] = None,
-    tablet_audio_fn: Optional[Callable[[bytes, int], Awaitable[Dict[str, Any]]]] = None,
+    tablet_audio_fn: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
 ) -> FastAPI:
     if require_token and not api_token:
         raise ValueError("AKIS_API_TOKEN es obligatorio cuando la API HTTP escucha fuera de loopback")
@@ -85,6 +87,44 @@ def create_akis_http_app(
             },
             "kiosk": kiosk_state_fn() if kiosk_state_fn is not None else {},
         }
+
+    @app.get("/akis/events")
+    async def akis_events(
+        request: Request,
+        x_akis_token: Optional[str] = Header(default=None),
+        token: Optional[str] = Query(default=None),
+    ) -> StreamingResponse:
+        _verify_token(x_akis_token, token)
+
+        async def _stream():
+            last_payload = ""
+            ticks = 0
+            while True:
+                if await request.is_disconnected():
+                    break
+                snap = tel.read()
+                payload_obj = {
+                    "telemetry": {
+                        "max_temp_c": snap.max_temp_c,
+                        "npu_temp_c": snap.npu_temp_c,
+                        "mem_available_mb": snap.mem_available_mb,
+                    },
+                    "kiosk": kiosk_state_fn() if kiosk_state_fn is not None else {},
+                }
+                payload = json.dumps(payload_obj, ensure_ascii=False)
+                if payload != last_payload or ticks >= 5:
+                    last_payload = payload
+                    ticks = 0
+                    yield f"data: {payload}\n\n"
+                else:
+                    ticks += 1
+                await asyncio.sleep(0.4)
+
+        return StreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/akis/action")
     async def akis_action(
@@ -150,6 +190,7 @@ def create_akis_http_app(
     async def akis_audio(
         request: Request,
         sample_rate: int = Query(default=16000, ge=8000, le=48000),
+        require_wake: bool = Query(default=False),
         x_akis_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
         _verify_token(x_akis_token)
@@ -158,6 +199,9 @@ def create_akis_http_app(
         pcm_bytes = await request.body()
         if not pcm_bytes:
             raise HTTPException(status_code=400, detail="Audio vacío")
-        return await tablet_audio_fn(pcm_bytes, sample_rate)
+        try:
+            return await tablet_audio_fn(pcm_bytes, sample_rate, require_wake=require_wake)
+        except TypeError:
+            return await tablet_audio_fn(pcm_bytes, sample_rate)
 
     return app

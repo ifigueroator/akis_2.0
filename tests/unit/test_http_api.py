@@ -115,12 +115,20 @@ def test_tablet_vision_and_audio_endpoints() -> None:
     async def fake_frame(jpeg_bytes: bytes) -> dict:
         return {"ok": True, "recognized": True, "user_label": "Hola, Iván", "bytes": len(jpeg_bytes)}
 
-    async def fake_audio(pcm_bytes: bytes, sr: int) -> dict:
-        return {"ok": True, "heard": "hola", "reply": "hola", "sample_rate": sr, "bytes": len(pcm_bytes)}
+    async def fake_audio(pcm_bytes: bytes, sr: int, *, require_wake: bool = False) -> dict:
+        return {
+            "ok": True,
+            "heard": "hola",
+            "reply": "hola",
+            "sample_rate": sr,
+            "require_wake": require_wake,
+            "bytes": len(pcm_bytes),
+        }
 
     app = create_akis_http_app(
         health_eval_fn=fake_health,
         api_token="secret-123",
+        kiosk_state_fn=lambda: {"mode": "EN ESPERA", "tablet_mode": False},
         tablet_frame_fn=fake_frame,
         tablet_audio_fn=fake_audio,
     )
@@ -134,7 +142,14 @@ def test_tablet_vision_and_audio_endpoints() -> None:
 
     assert client.post("/akis/audio", content=b"1234").status_code == 401
     assert client.post("/akis/audio", headers={"x-akis-token": "secret-123"}, content=b"").status_code == 400
-    r_a = client.post("/akis/audio?sample_rate=16000", headers={"x-akis-token": "secret-123"}, content=b"\x00\x01" * 100)
+    r_a = client.post(
+        "/akis/audio?sample_rate=16000&require_wake=1",
+        headers={"x-akis-token": "secret-123"},
+        content=b"\x00\x01" * 100,
+    )
     assert r_a.status_code == 200
     assert r_a.json()["sample_rate"] == 16000
+    assert r_a.json()["require_wake"] is True
+
+    assert client.get("/akis/events").status_code == 401
 

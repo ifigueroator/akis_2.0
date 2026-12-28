@@ -1382,14 +1382,17 @@ class AkisInteractiveCoordinator:
             return {
                 "ok": True,
                 "recognized": False,
+                "cam_status": "no_face",
                 "user_label": f"Hola, {sess.display_name}" if (sess and sess.display_name) else "Hola",
             }
 
         self._tablet_no_face_streak = 0
         det = dets[0]
         q = self.quality.assess(rgb_bytes, width, height, det.bbox)
+        cam_status = "unknown"
         if not q.passed:
             logger.info(f"Visión tablet: calidad insuficiente ({q})")
+            cam_status = "too_dark" if "too_dark" in getattr(q, "reasons", ()) else "low_quality"
         elif not self.liveness.evaluate_sync(rgb_bytes, width, height, det):
             logger.info("Visión tablet: liveness no superado")
         elif self.face_extractor and self.face_extractor.is_ready:
@@ -1401,6 +1404,7 @@ class AkisInteractiveCoordinator:
                 decision = self.matcher.identify(emb, gallery, quality_ok=True, liveness_verified=True)
                 prev_sess = self.tablet_sessions.current_session()
                 if decision.state == IdentityState.KNOWN:
+                    cam_status = "recognized"
                     if prev_sess is None or prev_sess.person_id != decision.person_id:
                         sess = await self.tablet_sessions.apply_decision(decision)
                         if sess:
@@ -1412,13 +1416,22 @@ class AkisInteractiveCoordinator:
                     logger.info(f"Visión tablet: sin coincidencia ({decision.state.value}, score={decision.score})")
 
         sess = self.tablet_sessions.current_session()
+        if sess and sess.display_name:
+            cam_status = "recognized"
         return {
             "ok": True,
             "recognized": bool(sess and sess.display_name),
+            "cam_status": cam_status,
             "user_label": f"Hola, {sess.display_name}" if (sess and sess.display_name) else "Hola",
         }
 
-    async def process_tablet_audio(self, pcm16_bytes: bytes, sample_rate: int = 16000) -> Dict[str, Any]:
+    async def process_tablet_audio(
+        self,
+        pcm16_bytes: bytes,
+        sample_rate: int = 16000,
+        *,
+        require_wake: bool = False,
+    ) -> Dict[str, Any]:
         """Transcribe audio PCM16 enviado desde el micrófono de la tablet y devuelve respuesta + WAV."""
         self._tablet_last_seen = time.monotonic()
         if not self._tablet_mode:
@@ -1444,6 +1457,9 @@ class AkisInteractiveCoordinator:
         text = await self.voice.stt.transcribe(pcm16_bytes, sample_rate, "es")
         text = (text or "").strip()
         if not text or _HALLUCINATION_RE.match(text):
+            return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
+        if require_wake and hasattr(self.voice, "_matches_wake_word") and not self.voice._matches_wake_word(text):
+            logger.info(f"Audio tablet ignorado (sin wake word): {text!r}")
             return {"ok": True, "heard": "", "reply": "", "audio_wav_b64": ""}
         logger.info(f"Audio tablet transcrito ({len(pcm16_bytes)}B, rms={rms:.0f}): {text!r}")
 
