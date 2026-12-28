@@ -153,3 +153,36 @@ def test_tablet_vision_and_audio_endpoints() -> None:
 
     assert client.get("/akis/events").status_code == 401
 
+
+def test_enroll_endpoint_auth_and_validation() -> None:
+    async def fake_health() -> dict:
+        return {"status": "healthy", "components": {}}
+
+    async def fake_enroll(name: str, images: list[str]) -> dict:
+        if name == "bad":
+            raise ValueError("Sin rostro claro")
+        return {"ok": True, "user_id": "local-123", "display_name": name, "samples_saved": len(images)}
+
+    app = create_akis_http_app(
+        health_eval_fn=fake_health,
+        api_token="secret-123",
+        enroll_fn=fake_enroll,
+    )
+    client = TestClient(app)
+
+    assert client.post("/akis/enroll", json={"display_name": "Ana", "images_b64": ["abc"]}).status_code == 401
+    r_bad = client.post(
+        "/akis/enroll",
+        headers={"x-akis-token": "secret-123"},
+        json={"display_name": "bad", "images_b64": ["abc"]},
+    )
+    assert r_bad.status_code == 400
+
+    r_ok = client.post(
+        "/akis/enroll",
+        headers={"x-akis-token": "secret-123"},
+        json={"display_name": "Carolina", "images_b64": ["img1", "img2", "img3"]},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["samples_saved"] == 3
+

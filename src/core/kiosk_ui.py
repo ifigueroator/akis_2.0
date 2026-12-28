@@ -94,6 +94,7 @@ KIOSK_HTML = r"""<!DOCTYPE html>
     transition: border-color .2s ease;
   }
   .cam-preview.active { display: block; }
+  .cam-preview.rear { transform: none; }
   .cam-preview.cam-recognized { border-color: var(--green); }
   .cam-preview.cam-too_dark, .cam-preview.cam-low_quality { border-color: var(--amber); }
   .cam-preview.cam-no_face, .cam-preview.cam-unknown { border-color: var(--muted); }
@@ -313,8 +314,10 @@ KIOSK_HTML = r"""<!DOCTYPE html>
       <div>
         <div class="section-title">Herramientas rápidas</div>
         <div class="toggle-grid">
-          <button class="btn primary" onclick="openPhotos()">📷 Galería de Fotos</button>
+          <button class="btn primary" onclick="openPhotos()">📷 Galería</button>
           <button class="btn" onclick="lookNow()">👁️ Mirar ahora</button>
+          <button id="btnFlipCam" class="btn" onclick="flipTabletCamera()" disabled style="opacity:0.45">🔄 Cám: Frontal</button>
+          <button class="btn good" onclick="openEnroll()">➕ Enrolar usuario</button>
         </div>
       </div>
     </section>
@@ -330,6 +333,19 @@ KIOSK_HTML = r"""<!DOCTYPE html>
     <button id="btnScreen" class="btn" onclick="toggleFullscreen()">⛶ Pantalla</button>
     <button id="btnPower" class="btn danger" onclick="confirmShutdown()">⏻ APAGAR</button>
   </footer>
+</div>
+
+<div id="enrollModal" class="modal-backdrop" onclick="if(event.target===this) closeEnroll()">
+  <div class="modal" style="width:min(480px,94vw)">
+    <div class="modal-header">
+      <strong style="font-size:18px">Enrolar Nuevo Usuario</strong>
+      <button class="btn" style="min-height:40px;padding:6px 14px" onclick="closeEnroll()">Cerrar</button>
+    </div>
+    <input id="enrollName" class="chat-input" type="text" placeholder="Nombre de la persona (ej. Carolina)" maxlength="40" autocomplete="off">
+    <video id="enrollVideo" autoplay playsinline muted style="width:100%;max-height:240px;border-radius:12px;background:#000;object-fit:cover;transform:scaleX(-1)"></video>
+    <div id="enrollStatus" style="font-size:13px;color:var(--muted);min-height:18px">Mira de frente con buena luz y presiona capturar.</div>
+    <button id="btnCaptureEnroll" class="btn good" onclick="startEnrollment()">📸 Capturar 3 fotos y Guardar</button>
+  </div>
 </div>
 
 <div id="photosModal" class="modal-backdrop" onclick="if(event.target===this) closePhotos()">
@@ -375,6 +391,8 @@ let currentTabletAudio = null;
 let currentTabletAudioUrl = null;
 let tabletWorkletNode = null;
 let tabletEventSource = null;
+let tabletFacingMode = "user";
+let enrollTempStream = null;
 let switchingPeripherals = false;
 const tabletVideo = document.getElementById("tabletCamPreview");
 const tabletCanvas = document.createElement("canvas");
@@ -510,6 +528,12 @@ function renderState(data) {
   }
   tBtn.disabled = !tabletActive;
   tBtn.style.opacity = tabletActive ? "1" : "0.45";
+  const flipBtn = document.getElementById("btnFlipCam");
+  if (flipBtn) {
+    flipBtn.disabled = !tabletActive;
+    flipBtn.style.opacity = tabletActive ? "1" : "0.45";
+    flipBtn.textContent = "🔄 Cám: " + (tabletFacingMode === "environment" ? "Trasera" : "Frontal");
+  }
 }
 
 async function refreshStatus() {
@@ -769,6 +793,107 @@ async function lookNow() {
   }
 }
 
+async function flipTabletCamera() {
+  if (!tabletActive || !navigator.mediaDevices?.getUserMedia) return;
+  const nextFacing = tabletFacingMode === "user" ? "environment" : "user";
+  try {
+    const newCam = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: nextFacing }, width: { ideal: 640 }, height: { ideal: 480 } },
+      audio: false
+    });
+    const newTrack = newCam.getVideoTracks()[0];
+    if (!newTrack) return;
+    if (tabletStream) {
+      for (const oldTr of tabletStream.getVideoTracks()) {
+        oldTr.stop();
+        tabletStream.removeTrack(oldTr);
+      }
+      tabletStream.addTrack(newTrack);
+    }
+    tabletFacingMode = nextFacing;
+    tabletVideo.srcObject = tabletStream;
+    if (tabletFacingMode === "environment") tabletVideo.classList.add("rear");
+    else tabletVideo.classList.remove("rear");
+    await tabletVideo.play();
+    sendTabletFrame();
+    refreshStatus();
+  } catch (e) {
+    alert("No se pudo cambiar a la cámara " + (nextFacing === "environment" ? "trasera" : "frontal") + ": " + e.message);
+  }
+}
+
+async function openEnroll() {
+  document.getElementById("enrollModal").classList.add("open");
+  document.getElementById("enrollStatus").textContent = "Mira de frente con buena luz y presiona capturar.";
+  const vid = document.getElementById("enrollVideo");
+  try {
+    if (tabletActive && tabletStream && tabletStream.getVideoTracks().length) {
+      vid.srcObject = tabletStream;
+    } else if (navigator.mediaDevices?.getUserMedia) {
+      enrollTempStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false
+      });
+      vid.srcObject = enrollTempStream;
+    }
+    await vid.play();
+  } catch (e) {
+    document.getElementById("enrollStatus").textContent = "No se pudo abrir la cámara: " + e.message;
+  }
+}
+
+function closeEnroll() {
+  document.getElementById("enrollModal").classList.remove("open");
+  const vid = document.getElementById("enrollVideo");
+  if (vid) vid.srcObject = null;
+  if (enrollTempStream) {
+    for (const tr of enrollTempStream.getTracks()) tr.stop();
+    enrollTempStream = null;
+  }
+}
+
+async function startEnrollment() {
+  const name = (document.getElementById("enrollName").value || "").trim();
+  const statusEl = document.getElementById("enrollStatus");
+  const btn = document.getElementById("btnCaptureEnroll");
+  if (name.length < 2) {
+    statusEl.textContent = "Ingresa un nombre de al menos 2 letras.";
+    return;
+  }
+  const vid = document.getElementById("enrollVideo");
+  if (!vid || !vid.videoWidth) {
+    statusEl.textContent = "La cámara aún no está lista.";
+    return;
+  }
+  btn.disabled = true;
+  const frames = [];
+  const capCanvas = document.createElement("canvas");
+  const scale = Math.min(1, 640 / Math.max(vid.videoWidth, vid.videoHeight));
+  capCanvas.width = Math.max(160, Math.round(vid.videoWidth * scale));
+  capCanvas.height = Math.max(120, Math.round(vid.videoHeight * scale));
+  const ctx = capCanvas.getContext("2d");
+  for (let i = 1; i <= 3; i++) {
+    statusEl.textContent = "Capturando foto " + i + " de 3...";
+    ctx.drawImage(vid, 0, 0, capCanvas.width, capCanvas.height);
+    frames.push(capCanvas.toDataURL("image/jpeg", 0.88));
+    if (i < 3) await new Promise((r) => setTimeout(r, 450));
+  }
+  statusEl.textContent = "Procesando rostro en Radxa...";
+  try {
+    const res = await apiFetch("/akis/enroll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ display_name: name, images_b64: frames })
+    });
+    const out = await res.json();
+    statusEl.textContent = "✅ Usuario '" + out.display_name + "' guardado (" + out.samples_saved + " muestras).";
+  } catch (e) {
+    statusEl.textContent = "❌ No se pudo enrolar. Acércate con buena luz e intenta de nuevo.";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function setPeripheralsMode(useTablet) {
   if (switchingPeripherals) return;
   switchingPeripherals = true;
@@ -918,11 +1043,13 @@ async function toggleTabletPeripherals() {
   }
   try {
     tabletStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+      video: { facingMode: { ideal: tabletFacingMode }, width: { ideal: 640 }, height: { ideal: 480 } },
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
     });
     tabletVideo.srcObject = tabletStream;
     tabletVideo.classList.add("active");
+    if (tabletFacingMode === "environment") tabletVideo.classList.add("rear");
+    else tabletVideo.classList.remove("rear");
     tabletVideo.onloadeddata = () => { sendTabletFrame(); };
     await tabletVideo.play();
     await setupTabletAudioCapture(tabletStream);

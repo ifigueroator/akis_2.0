@@ -1504,6 +1504,91 @@ class AkisInteractiveCoordinator:
             "audio_wav_b64": wav_b64,
         }
 
+    async def enroll_user_from_tablet(self, display_name: str, images_b64: List[str]) -> Dict[str, Any]:
+        """Enrola un usuario nuevo localmente usando fotogramas capturados desde la tablet."""
+        import base64
+        import io
+        from datetime import datetime, timezone
+        from uuid import uuid4
+        import numpy as np
+        from PIL import Image, ImageOps
+
+        clean_name = " ".join((display_name or "").strip().split())
+        if len(clean_name) < 2 or len(clean_name) > 40:
+            raise ValueError("El nombre debe tener entre 2 y 40 caracteres")
+        if not images_b64 or len(images_b64) > 5:
+            raise ValueError("Debes enviar entre 1 y 5 fotos")
+        if not self.detector or not self.detector.is_ready or not self.face_extractor or not self.face_extractor.is_ready:
+            raise RuntimeError("Detector o extractor facial no disponible")
+
+        embeddings: List[List[float]] = []
+        for idx, b64 in enumerate(images_b64):
+            raw_b64 = b64.split(",", 1)[-1]
+            try:
+                jpeg_bytes = base64.b64decode(raw_b64)
+            except Exception as exc:
+                raise ValueError(f"Foto {idx + 1} inválida: {exc}")
+
+            def _prep() -> tuple[bytes, bytes]:
+                img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+                img_640 = ImageOps.pad(img, (640, 480), color=(0, 0, 0))
+                img_320 = img_640.resize((320, 320), Image.Resampling.BILINEAR)
+                return img_640.tobytes(), img_320.tobytes()
+
+            rgb_bytes, npu_bytes = await asyncio.to_thread(_prep)
+            dets = await asyncio.to_thread(self.detector.detect, npu_bytes, 640, 480)
+            if not dets or dets[0].confidence < 0.70:
+                continue
+            q = self.quality.assess(rgb_bytes, 640, 480, dets[0].bbox)
+            if not q.passed:
+                continue
+            emb = await self.face_extractor.extract(rgb_bytes, 640, 480)
+            if emb is not None:
+                embeddings.append(list(emb))
+
+        if not embeddings:
+            raise ValueError("No se pudo extraer un rostro claro. Mejora la luz y mira de frente.")
+
+        mean_arr = np.mean(np.array(embeddings, dtype=np.float32), axis=0)
+        norm = float(np.linalg.norm(mean_arr))
+        if norm > 0:
+            mean_arr = mean_arr / norm
+        mean_emb = [float(x) for x in mean_arr.tolist()]
+
+        user_id = f"local-{uuid4().hex[:12]}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await self.cache.upsert_users(
+            [
+                {
+                    "id": user_id,
+                    "display_name": clean_name,
+                    "role": "user",
+                    "is_active": True,
+                    "face_embedding": mean_emb,
+                    "updated_at": now_iso,
+                }
+            ]
+        )
+        enc_rows = [
+            {
+                "id": f"enc-{uuid4().hex[:12]}",
+                "user_id": user_id,
+                "face_encoding": emb,
+                "quality_score": 1.0,
+                "source": "tablet_enroll",
+                "created_at": now_iso,
+            }
+            for emb in embeddings
+        ]
+        await self.cache.upsert_face_encodings(enc_rows)
+        logger.info(f"Usuario enrolado desde tablet: {clean_name} ({user_id}, {len(embeddings)} muestras)")
+        return {
+            "ok": True,
+            "user_id": user_id,
+            "display_name": clean_name,
+            "samples_saved": len(embeddings),
+        }
+
     async def handle_kiosk_action(self, action: str, value: Any = None) -> Dict[str, Any]:
         """Ejecuta una acción de control enviada desde el panel kiosko de la tablet."""
         act = (action or "").strip().lower()

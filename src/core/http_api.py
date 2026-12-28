@@ -23,6 +23,11 @@ class ActionRequest(BaseModel):
     value: Any = None
 
 
+class EnrollRequest(BaseModel):
+    display_name: str = Field(min_length=2, max_length=40)
+    images_b64: List[str] = Field(min_length=1, max_length=5)
+
+
 def create_akis_http_app(
     *,
     health_eval_fn: Callable[[], Coroutine[Any, Any, Dict[str, Any]]],
@@ -37,6 +42,7 @@ def create_akis_http_app(
     photo_path_fn: Optional[Callable[[str], Optional[Path]]] = None,
     tablet_frame_fn: Optional[Callable[[bytes], Awaitable[Dict[str, Any]]]] = None,
     tablet_audio_fn: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
+    enroll_fn: Optional[Callable[[str, List[str]], Awaitable[Dict[str, Any]]]] = None,
 ) -> FastAPI:
     if require_token and not api_token:
         raise ValueError("AKIS_API_TOKEN es obligatorio cuando la API HTTP escucha fuera de loopback")
@@ -203,5 +209,20 @@ def create_akis_http_app(
             return await tablet_audio_fn(pcm_bytes, sample_rate, require_wake=require_wake)
         except TypeError:
             return await tablet_audio_fn(pcm_bytes, sample_rate)
+
+    @app.post("/akis/enroll")
+    async def akis_enroll(
+        body: EnrollRequest,
+        x_akis_token: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _verify_token(x_akis_token)
+        if enroll_fn is None:
+            raise HTTPException(status_code=503, detail="Enrolamiento no configurado")
+        try:
+            return await enroll_fn(body.display_name, body.images_b64)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
 
     return app

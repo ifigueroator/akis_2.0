@@ -336,7 +336,11 @@ class AkisCacheDB:
         active_set = {str(uid) for uid in active_user_ids}
         cursor = await conn.execute("SELECT id, is_active FROM users")
         rows = await cursor.fetchall()
-        to_delete = [r["id"] for r in rows if r["id"] not in active_set or r["is_active"] == 0]
+        to_delete = [
+            r["id"]
+            for r in rows
+            if not str(r["id"]).startswith("local-") and (r["id"] not in active_set or r["is_active"] == 0)
+        ]
         if not to_delete:
             return 0
         placeholders = ",".join("?" for _ in to_delete)
@@ -353,7 +357,7 @@ class AkisCacheDB:
         count = await self.upsert_users(users)
         purged = await self.purge_revoked_and_missing(active_ids)
         conn = self._require_conn()
-        await conn.execute("DELETE FROM user_face_encodings")
+        await conn.execute("DELETE FROM user_face_encodings WHERE user_id NOT LIKE 'local-%'")
         encodings = [e for e in payload["user_face_encodings"] if str(e.get("user_id")) in active_ids]
         if isinstance(payload.get("profiles"), list):
             await conn.execute("DELETE FROM user_cognitive_profiles")
