@@ -18,7 +18,8 @@ def test_fast_path_time_date_greeting_and_fallthrough() -> None:
 
     assert fp.try_respond("¿Qué hora es?") == "Son las 21 horas con 5 minutos."
     assert fp.try_respond("¿Qué día es hoy?") == "Hoy es viernes 11 de diciembre de 2026."
-    assert fp.try_respond("Hola robot", user_name="Iván") == "¡Hola, Iván! Estoy listo para ayudarte."
+    assert fp.try_respond("Hola robot", user_name="Iván", is_odonato_online=False) == "¡Hola, Iván! Qué gusto saludarte. ¿Cómo va tu día?"
+    assert fp.try_respond("Hola robot", user_name="Iván", is_odonato_online=True) is None
     assert fp.try_respond("¿Quién soy?", user_name="Iván") == "Eres Iván."
     assert "operativo" in (fp.try_respond("¿Cuál es tu estado?", is_odonato_online=False) or "")
     assert fp.try_respond("¿Qué es la matemática cuántica?") is None

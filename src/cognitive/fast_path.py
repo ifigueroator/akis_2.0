@@ -222,12 +222,15 @@ class FastPathResponder:
             return "No veo a nadie identificado en este momento frente a la cámara."
 
         if _STATUS_RE.match(clean):
-            odonato_txt = "conectado a Odonato" if is_odonato_online else "trabajando en modo local sin Odonato"
-            return f"Estoy operativo y escuchándote, {odonato_txt}."
+            if is_odonato_online:
+                return None
+            return "Estoy operativo y escuchándote en modo local."
 
         if _GREETING_RE.match(clean):
+            if is_odonato_online:
+                return None
             if user_name and user_name not in ("Usuario", "Invitado", "guest"):
-                return f"¡Hola, {user_name}! Estoy listo para ayudarte."
-            return "¡Hola! Estoy listo para ayudarte."
+                return f"¡Hola, {user_name}! Qué gusto saludarte. ¿Cómo va tu día?"
+            return "¡Hola! Qué gusto saludarte. ¿En qué te acompaño hoy?"
 
         return None

@@ -185,11 +185,14 @@ class ConversationOrchestrator:
         noise = {"si", "sí", "no", "ok", "gracias", "perfecto, quedo atento a tu próxima pregunta."}
         substantive = [
             m for m in history
-            if len(m["content"].split()) > 2 and m["content"].strip().lower() not in noise
-        ][-3:]
+            if len(m["content"].split()) >= 2 and m["content"].strip().lower() not in noise
+        ][-6:]
         if substantive and not _STANDALONE_Q_RE.match(prompt_text):
-            ctx_lines = "\n".join(f"- {m['content'][:160]}" for m in substantive)
-            enriched = f"Contexto reciente:\n{ctx_lines}\n\nPregunta actual: {prompt_text}"
+            ctx_lines = "\n".join(
+                f"{'Usuario' if m.get('role') == 'user' else 'AKIS'}: {m['content'][:220]}"
+                for m in substantive
+            )
+            enriched = f"Conversación reciente:\n{ctx_lines}\n\nUsuario ahora: {prompt_text}"
         else:
             enriched = prompt_text
         return AIRequest(prompt=enriched, system_prompt=system_prompt, person_id=person_id)
@@ -331,14 +334,7 @@ class ConversationOrchestrator:
                     await self.recall.save_turn_summary(session, clean_text, remote_text)
                     state.awaiting_response_feedback = False
                     if on_sentence is not None:
-                        buf = remote_text
-                        while True:
-                            sentence, buf = _pop_ready_sentence(buf)
-                            if sentence is None:
-                                break
-                            await on_sentence(sentence)
-                        if buf.strip():
-                            await on_sentence(buf.strip())
+                        await on_sentence(remote_text)
                     return TurnResult(immediate_text=remote_text, source="odonato", ask_feedback=False)
             except Exception as exc:
                 logger.warning(f"Odonato no disponible en turno directo ({exc}); usando respaldo local NPU")

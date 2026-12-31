@@ -128,8 +128,8 @@ class VoicePipelineService:
         try:
             await self.tts.speak(text, interruptible=True)
             self._last_interaction_ts = time.monotonic()
-            # Breve margen de drenado A2DP para no captar la cola de su propia voz sin perder respuestas inmediatas
-            await asyncio.sleep(0.35)
+            # Breve margen de drenado A2DP para no captar la cola de su propia voz sin cortar fluidez
+            await asyncio.sleep(0.12)
         finally:
             if self.turns.state.value == "speaking":
                 self.turns.set_idle()
