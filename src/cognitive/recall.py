@@ -23,7 +23,7 @@ _RECALL_RE = re.compile(
     r"(?:te\s+acuerdas|guardas|recuerdas)\s+(?:de\s+)?(?:qu[eé]\s+(?:hablamos|conversamos)|cuando\s+(?:hablamos|conversamos))"
     r"|(?:(?:todo\s+)?lo\s+que|qu[eé]|de\s+qu[eé]|cu[aá]les?\s+fueron)\s+(?:hablamos|conversamos|platicamos|dijimos)"
     r"|(?:est[aá]bamos|estuvimos)\s+(?:hablando|conversando)"
-    r"|(?:hace\s+un\s+rato|reci[eé]n|m[aá]s\s+temprano|hace\s+unas\s+horas)\s+(?:.*?)(?:habl|convers|dij|mencion)"
+    r"|(?:hace\s+un\s+(?:rato|momento|instante)|hace\s+(?:unos\s+momentos|poco)|reci[eé]n|ahorita|m[aá]s\s+temprano|hace\s+unas\s+horas)\s+(?:.*?)(?:habl|convers|dij|mencion)"
     r"|conversaciones\s+(?:pasadas|anteriores|de\s+ayer|de\s+hoy)"
     r"|historial\s+de\s+conversaciones"
     r")",
@@ -68,6 +68,11 @@ _STOP_WORDS = {
     "era",
     "fue",
     "rato",
+    "momento",
+    "momentos",
+    "instante",
+    "poco",
+    "ahorita",
     "temprano",
     "recien",
     "recién",
@@ -165,7 +170,22 @@ class ConversationRecallManager:
             start = today_start - timedelta(days=1)
             return start, today_start, "ayer"
         if "hoy" in low or any(
-            k in low for k in ("hace un rato", "recién", "recien", "más temprano", "mas temprano", "hace unas horas", "estábamos", "estabamos")
+            k in low
+            for k in (
+                "hace un rato",
+                "hace un momento",
+                "hace unos momentos",
+                "hace un instante",
+                "hace poco",
+                "ahorita",
+                "recién",
+                "recien",
+                "más temprano",
+                "mas temprano",
+                "hace unas horas",
+                "estábamos",
+                "estabamos",
+            )
         ):
             return today_start, today_start + timedelta(days=1), "hoy"
         if "esta semana" in low or "últimos días" in low or "ultimos dias" in low:
