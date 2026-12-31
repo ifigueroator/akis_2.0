@@ -366,3 +366,52 @@ def test_specific_calendar_date_handles_whisper_variants_and_skips_reminders() -
     assert fp.try_respond("robot que diaca el 8 de enero de 2027") == "El 8 de enero de 2027 cae viernes."
     assert fp.try_respond("Pobot, qué dirá cae el 8 de enero de 2027.") == "El 8 de enero de 2027 cae viernes."
     assert fp.try_respond("Recuerda que el 8 de enero de 2027 tengo cita médica") is None
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_streams_odonato_sentences() -> None:
+    local_ai = AsyncMock()
+    bridge = AsyncMock()
+    bridge.resolve_context.return_value = AsyncMock(
+        person_id="u1",
+        preferred_tone="warm",
+        verbosity_level=2,
+        bio_summary="",
+        facts=[],
+        negative_guidelines=[],
+        memories=[],
+    )
+    bridge.cache.get_feedback_summary = AsyncMock(return_value={"recent": []})
+
+    class FakeRemoteAI:
+        async def generate_stream(self, _req):
+            for tok in ("Hola ", "Iván. ", "¿Cómo ", "estás ", "hoy?"):
+                yield tok
+
+    remote_tasks = AsyncMock()
+    remote_tasks.remote_ai = FakeRemoteAI()
+
+    orch = ConversationOrchestrator(
+        router=QueryRouter(),
+        local_ai=local_ai,
+        bridge=bridge,
+        remote_tasks=remote_tasks,
+        is_odonato_online_fn=lambda: True,
+        prefer_remote_when_online=True,
+    )
+    sess = ActiveSession(
+        person_id="u1",
+        display_name="Iván",
+        role="user",
+        state=IdentityState.KNOWN,
+        expires_at=datetime.now(tz=None).replace(year=2030),
+    )
+    spoken = []
+
+    async def _on_sentence(s: str) -> None:
+        spoken.append(s)
+
+    res = await orch.handle_user_turn("Cuéntame algo breve", sess, on_sentence=_on_sentence)
+    assert res.source == "odonato"
+    assert spoken == ["Hola Iván.", "¿Cómo estás hoy?"]
+    assert res.immediate_text == "Hola Iván. ¿Cómo estás hoy?"

@@ -3,8 +3,9 @@
 import asyncio
 from dataclasses import dataclass, field
 from enum import Enum
+import json
 import time
-from typing import Dict, Optional
+from typing import AsyncIterator, Dict, Optional
 from uuid import uuid4
 import httpx
 
@@ -103,6 +104,51 @@ class RemoteOdonatoLLMClient:
                 source="odonato",
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
+        except httpx.TimeoutException as exc:
+            self._record_failure()
+            raise OperationTimeoutError("Timeout en Odonato LLM remoto", timeout_s=self.timeout_s) from exc
+        except Exception as exc:
+            self._record_failure()
+            raise DependencyUnavailableError(f"Odonato LLM no disponible: {exc}", dependency="odonato_llm") from exc
+
+    async def generate_stream(self, request: AIRequest) -> AsyncIterator[str]:
+        """Genera tokens en streaming desde Odonato LLM (/api/chat con stream=True)."""
+        if self.is_circuit_open():
+            raise DependencyUnavailableError("Circuit breaker abierto para Odonato LLM", dependency="odonato_llm")
+        if self._http is None:
+            await self.start()
+        assert self._http is not None
+
+        messages = []
+        if request.system_prompt:
+            messages.append({"role": "system", "content": request.system_prompt})
+        user_msg: dict = {"role": "user", "content": request.prompt}
+        if request.images:
+            user_msg["images"] = list(request.images)
+        messages.append(user_msg)
+
+        try:
+            async with self._http.stream(
+                "POST",
+                "/api/chat",
+                json={
+                    "model": self.model,
+                    "messages": messages,
+                    "stream": True,
+                    "options": {"temperature": 0.4},
+                },
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    data = json.loads(line)
+                    chunk = str(data.get("message", {}).get("content", ""))
+                    if chunk:
+                        yield chunk
+                    if data.get("done"):
+                        break
+            self._consecutive_failures = 0
         except httpx.TimeoutException as exc:
             self._record_failure()
             raise OperationTimeoutError("Timeout en Odonato LLM remoto", timeout_s=self.timeout_s) from exc

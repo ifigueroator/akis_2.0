@@ -326,6 +326,38 @@ class ConversationOrchestrator:
         req = self._build_ai_request(clean_text, system_prompt + rl_hint, ctx.person_id, state)
         remote_ai = getattr(self.remote_tasks, "remote_ai", None)
         if self.prefer_remote_when_online and self.is_odonato_online_fn() and remote_ai is not None:
+            stream_fn = getattr(remote_ai, "generate_stream", None)
+            if on_sentence is not None and callable(stream_fn):
+                buf = ""
+                parts: list[str] = []
+                try:
+                    stream_obj = stream_fn(req)
+                    if hasattr(stream_obj, "__aiter__"):
+                        async for chunk in stream_obj:
+                            buf += chunk
+                            while True:
+                                sentence, buf = _pop_ready_sentence(buf)
+                                if sentence is None:
+                                    break
+                                parts.append(sentence)
+                                await on_sentence(sentence)
+                        tail = buf.strip()
+                        if tail:
+                            parts.append(tail)
+                            await on_sentence(tail)
+                        remote_text = " ".join(parts).strip()
+                        if remote_text:
+                            state.short_term.add_assistant(remote_text)
+                            await self.recall.save_turn_summary(session, clean_text, remote_text)
+                            state.awaiting_response_feedback = False
+                            return TurnResult(immediate_text=remote_text, source="odonato", ask_feedback=False)
+                except Exception as exc:
+                    if parts:
+                        remote_text = " ".join(parts).strip()
+                        state.short_term.add_assistant(remote_text)
+                        state.awaiting_response_feedback = False
+                        return TurnResult(immediate_text=remote_text, source="odonato", ask_feedback=False)
+                    logger.warning(f"Odonato streaming no disponible ({exc}); intentando fallback")
             try:
                 remote_resp = await asyncio.wait_for(remote_ai.generate(req), timeout=15.0)
                 remote_text = (remote_resp.text or "").strip()
