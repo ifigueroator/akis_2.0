@@ -91,7 +91,7 @@ class AkisInteractiveCoordinator:
         quality: Optional[FaceQualityAssessor] = None,
         liveness: Optional[PassiveLivenessEvaluator] = None,
         matcher: Optional[BiometricMatcher] = None,
-        vision_interval_s: float = 3.0,
+        vision_interval_s: float = 18.0,
     ) -> None:
         self.bus = bus
         self.orchestrator = orchestrator
@@ -115,6 +115,10 @@ class AkisInteractiveCoordinator:
         self.vision_interval_s = vision_interval_s
 
         self._vision_task: Optional[asyncio.Task[None]] = None
+        self._vision_wake_event = asyncio.Event()
+        self._vision_lock = asyncio.Lock()
+        self._vision_unknown_streak = 0
+        self._vision_no_face_streak = 0
         self._reminder_task: Optional[asyncio.Task[None]] = None
         self._proactive_task: Optional[asyncio.Task[None]] = None
         self.proactive = ProactiveCompanion(enabled=False)
@@ -324,6 +328,15 @@ class AkisInteractiveCoordinator:
         """Procesa un turno de usuario (desde voz o HTTP /akis/chat) y opcionalmente lo habla."""
         t0 = time.perf_counter()
         async with self._turn_lock:
+            if (
+                use_live_camera_session
+                and not self.is_tablet_mode()
+                and self.sessions.current_session() is None
+            ):
+                try:
+                    await asyncio.wait_for(self._run_vision_cycle_once(), timeout=1.5)
+                except Exception:
+                    pass
             sess = self.sessions.refresh_current() if use_live_camera_session else session_override
             clean_q = _LEADING_WAKE_RE.sub("", text).strip() or text.strip()
             if (
@@ -584,6 +597,7 @@ class AkisInteractiveCoordinator:
             await self._update_display(DisplayMode.IDLE, "Listo para conversar")
 
     async def _on_voice_listening(self, _ev: Event) -> None:
+        self._vision_wake_event.set()
         if not self._turn_lock.locked():
             await self._update_display(DisplayMode.LISTENING, "Te escucho...")
 
@@ -916,6 +930,7 @@ class AkisInteractiveCoordinator:
             logger.error(f"Error ejecutando apagado: {exc}")
 
     async def _on_touch_tap(self, event: Event) -> None:
+        self._vision_wake_event.set()
         x = int(event.payload.get("x", -1))
         y = int(event.payload.get("y", -1))
         btn_id = hit_test_touch_button(x, y, mode=self._last_display_mode)
@@ -1206,73 +1221,84 @@ class AkisInteractiveCoordinator:
         await self._update_display(DisplayMode.ALERT, "Apagando el sistema...")
         await self._execute_poweroff()
 
+    def _is_vision_paused(self) -> bool:
+        return (
+            self.is_tablet_mode()
+            or self._turn_lock.locked()
+            or self._last_display_mode in (DisplayMode.THINKING, DisplayMode.SPEAKING)
+        )
+
+    async def _run_vision_cycle_once(self) -> None:
+        if not self.camera or not self.detector or not self.detector.is_ready:
+            return
+        async with self._vision_lock:
+            frame = await self.camera.get_latest_frame()
+            if frame is None or not frame.npu_data:
+                return
+
+            dets = await asyncio.to_thread(self.detector.detect, frame.npu_data, frame.width, frame.height)
+            if not dets or dets[0].confidence < 0.75:
+                if self.sessions.current_session() is not None:
+                    self._vision_no_face_streak += 1
+                    if self._vision_no_face_streak >= 3:
+                        self._vision_no_face_streak = 0
+                        self._vision_unknown_streak = 0
+                        self.sessions.clear()
+                        logger.info("Sesión anterior cerrada: sin rostro frente a la cámara")
+                        await self._update_display(DisplayMode.IDLE, "Listo para conversar")
+                return
+
+            self._vision_no_face_streak = 0
+            det = dets[0]
+            q = self.quality.assess(frame.data, frame.width, frame.height, det.bbox)
+            if not q.passed:
+                return
+            live_ok = self.liveness.evaluate_sync(frame.data, frame.width, frame.height, det)
+            if not live_ok or not self.face_extractor or not self.face_extractor.is_ready:
+                return
+
+            emb = await self.face_extractor.extract(frame.data, frame.width, frame.height)
+            if emb is None:
+                logger.info(f"Visión: rostro conf={det.confidence} bbox={det.bbox} pero face_api no extrajo descriptor")
+                return
+
+            gallery = await self.cache.load_active_gallery()
+            # Nota: identify() (1:N) produce KNOWN para saludo/personalización básica;
+            # acciones privadas exigen AUTHENTICATED (verificación 1:1 vía matcher.verify()).
+            decision = self.matcher.identify(emb, gallery, quality_ok=True, liveness_verified=True)
+            prev_sess = self.sessions.current_session()
+            if decision.state == IdentityState.KNOWN:
+                self._vision_unknown_streak = 0
+                if prev_sess is not None and prev_sess.person_id == decision.person_id:
+                    self.sessions.refresh_current()
+                    return
+                sess = await self.sessions.apply_decision(decision)
+                if sess:
+                    logger.info(f"Usuario reconocido: {sess.display_name} (score={decision.score})")
+                    await self._update_display(DisplayMode.IDLE, f"Hola {sess.display_name}")
+            else:
+                logger.info(f"Visión: sin coincidencia ({decision.state.value}, score={decision.score})")
+                if prev_sess is not None:
+                    self._vision_unknown_streak += 1
+                    if self._vision_unknown_streak >= 2:
+                        self._vision_unknown_streak = 0
+                        self.sessions.clear()
+                        logger.info("Sesión anterior cerrada: rostro desconocido frente a la cámara")
+                        await self._update_display(DisplayMode.IDLE, "Listo para conversar")
+
     async def _vision_loop(self) -> None:
-        unknown_streak = 0
-        no_face_streak = 0
         while self._running:
             try:
                 has_sess = self.sessions.current_session() is not None
-                await asyncio.sleep(5.0 if has_sess else self.vision_interval_s)
-                if self.is_tablet_mode():
+                timeout_s = 15.0 if has_sess else max(15.0, self.vision_interval_s)
+                try:
+                    await asyncio.wait_for(self._vision_wake_event.wait(), timeout=timeout_s)
+                except asyncio.TimeoutError:
+                    pass
+                self._vision_wake_event.clear()
+                if self._is_vision_paused():
                     continue
-                if self._turn_lock.locked():
-                    continue
-                if not self.camera or not self.detector or not self.detector.is_ready:
-                    continue
-
-                frame = await self.camera.get_latest_frame()
-                if frame is None or not frame.npu_data:
-                    continue
-
-                dets = await asyncio.to_thread(self.detector.detect, frame.npu_data, frame.width, frame.height)
-                if not dets or dets[0].confidence < 0.75:
-                    if self.sessions.current_session() is not None:
-                        no_face_streak += 1
-                        if no_face_streak >= 3:
-                            no_face_streak = 0
-                            unknown_streak = 0
-                            self.sessions.clear()
-                            logger.info("Sesión anterior cerrada: sin rostro frente a la cámara (15s)")
-                            await self._update_display(DisplayMode.IDLE, "Listo para conversar")
-                    continue
-
-                no_face_streak = 0
-                det = dets[0]
-                q = self.quality.assess(frame.data, frame.width, frame.height, det.bbox)
-                if not q.passed:
-                    continue
-                live_ok = self.liveness.evaluate_sync(frame.data, frame.width, frame.height, det)
-                if not live_ok or not self.face_extractor or not self.face_extractor.is_ready:
-                    continue
-
-                emb = await self.face_extractor.extract(frame.data, frame.width, frame.height)
-                if emb is None:
-                    logger.info(f"Visión: rostro conf={det.confidence} bbox={det.bbox} pero face_api no extrajo descriptor")
-                    continue
-
-                gallery = await self.cache.load_active_gallery()
-                # Nota: identify() (1:N) produce KNOWN para saludo/personalización básica;
-                # acciones privadas exigen AUTHENTICATED (verificación 1:1 vía matcher.verify()).
-                decision = self.matcher.identify(emb, gallery, quality_ok=True, liveness_verified=True)
-                prev_sess = self.sessions.current_session()
-                if decision.state == IdentityState.KNOWN:
-                    unknown_streak = 0
-                    if prev_sess is not None and prev_sess.person_id == decision.person_id:
-                        self.sessions.refresh_current()
-                        continue
-                    sess = await self.sessions.apply_decision(decision)
-                    if sess:
-                        logger.info(f"Usuario reconocido: {sess.display_name} (score={decision.score})")
-                        await self._update_display(DisplayMode.IDLE, f"Hola {sess.display_name}")
-                else:
-                    logger.info(f"Visión: sin coincidencia ({decision.state.value}, score={decision.score})")
-                    if prev_sess is not None:
-                        unknown_streak += 1
-                        if unknown_streak >= 2:
-                            unknown_streak = 0
-                            self.sessions.clear()
-                            logger.info("Sesión anterior cerrada: rostro desconocido frente a la cámara")
-                            await self._update_display(DisplayMode.IDLE, "Listo para conversar")
+                await self._run_vision_cycle_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

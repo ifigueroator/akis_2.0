@@ -430,3 +430,33 @@ def test_step2_turn_manager_timeout_and_chilean_prompt() -> None:
     assert "español de Chile" in prompt
     assert "1 o 2 oraciones" in prompt
     assert "sin listas" in prompt
+
+
+@pytest.mark.asyncio
+async def test_step3_coordinator_vision_pause_and_wake() -> None:
+    from src.coordinator import AkisInteractiveCoordinator
+    from src.core.events import BoundedEventBus, Event
+    from src.interfaces.display import DisplayMode
+
+    coord = AkisInteractiveCoordinator(
+        bus=BoundedEventBus(),
+        orchestrator=MagicMock(),
+        display=AsyncMock(),
+        sessions=MagicMock(),
+        cache=AsyncMock(),
+        sync_svc=MagicMock(),
+        routines=MagicMock(),
+        reminders=MagicMock(),
+    )
+    assert coord.vision_interval_s >= 15.0
+    assert not coord._is_vision_paused()
+    coord._last_display_mode = DisplayMode.THINKING
+    assert coord._is_vision_paused()
+    coord._last_display_mode = DisplayMode.SPEAKING
+    assert coord._is_vision_paused()
+    coord._last_display_mode = DisplayMode.IDLE
+    assert not coord._is_vision_paused()
+
+    coord._vision_wake_event.clear()
+    await coord._on_voice_listening(Event(topic="VOICE_LISTENING"))
+    assert coord._vision_wake_event.is_set()
