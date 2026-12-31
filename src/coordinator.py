@@ -122,6 +122,9 @@ class AkisInteractiveCoordinator:
         self._running = False
         self._turn_lock = asyncio.Lock()
         self._ack_chime = _build_chime_pcm(16000)
+        self._filler_pcms: List[bytes] = []
+        self._filler_sr: int = 22050
+        self._filler_task: Optional[asyncio.Task[None]] = None
         self._active_sentence_q: Optional[asyncio.Queue[Optional[str]]] = None
         self._speech_cancelled = False
         self._interrupted_remainder: List[str] = []
@@ -177,6 +180,9 @@ class AkisInteractiveCoordinator:
             await self.face_extractor.start()
         if self.voice is not None:
             await self.voice.start()
+            synth_fn = getattr(self.voice.tts, "synthesize_raw", None)
+            if callable(synth_fn):
+                asyncio.create_task(self._preload_fillers(), name="akis-filler-preload")
             preload_fn = getattr(self.voice.tts, "preload_phrases", None)
             if callable(preload_fn):
                 asyncio.create_task(
@@ -464,6 +470,8 @@ class AkisInteractiveCoordinator:
                         self._interrupted_at = time.monotonic()
                         self._interrupted_owner = owner
                         return
+                    if not streamed_any:
+                        await self._stop_filler()
                     streamed_any = True
                     await sentence_q.put(sentence)
 
@@ -486,6 +494,27 @@ class AkisInteractiveCoordinator:
 
                 speaker_task = asyncio.create_task(_speaker_worker(), name="akis-tts-stream")
                 try:
+                    user_lbl = sess.display_name if sess else "Usuario"
+                    will_hit_fast = (
+                        self.orchestrator.fast_path.try_respond(
+                            clean_q,
+                            user_name=user_lbl,
+                            is_odonato_online=self.orchestrator.is_odonato_online_fn(),
+                        )
+                        is not None
+                    )
+                    if (
+                        not will_hit_fast
+                        and self._filler_pcms
+                        and self.orchestrator.is_odonato_online_fn()
+                        and hasattr(self.voice.tts, "play_raw")
+                    ):
+                        import random
+                        pcm = random.choice(self._filler_pcms)
+                        self._filler_task = asyncio.create_task(
+                            self.voice.tts.play_raw(pcm, self._filler_sr),
+                            name="akis-odonato-filler",
+                        )
                     result = await self.orchestrator.handle_user_turn(
                         text,
                         sess,
@@ -496,10 +525,12 @@ class AkisInteractiveCoordinator:
                     task_id = result.remote_task_id
                     if not self._speech_cancelled:
                         if not streamed_any and reply:
+                            await self._stop_filler()
                             await sentence_q.put(reply)
                         if result.ask_feedback:
                             await sentence_q.put("¿Está bien esta respuesta?")
                 finally:
+                    await self._stop_filler()
                     self._active_sentence_q = None
                     await sentence_q.put(None)
                     await speaker_task
@@ -579,8 +610,42 @@ class AkisInteractiveCoordinator:
         if not self._turn_lock.locked():
             await self._update_display(DisplayMode.IDLE, "Listo para conversar")
 
+    async def _preload_fillers(self) -> None:
+        """Pre-sintetiza muletillas cortas en RAM (sin escribir disco) para enmascarar latencia."""
+        if self.voice is None or not hasattr(self.voice.tts, "synthesize_raw"):
+            return
+        self._filler_sr = int(getattr(self.voice.tts, "sample_rate", 22050) or 22050)
+        phrases = ("A ver...", "Mmm, déjame cachar...", "Un segundo...")
+        pcms: List[bytes] = []
+        for phrase in phrases:
+            try:
+                pcm = await self.voice.tts.synthesize_raw(phrase)
+                if pcm:
+                    pcms.append(pcm)
+            except Exception as exc:
+                logger.debug(f"No se pudo pre-sintetizar muletilla {phrase!r}: {exc}")
+        if pcms:
+            self._filler_pcms = pcms
+            logger.info(f"Muletillas pre-sintetizadas en RAM: {len(pcms)} frases ({self._filler_sr}Hz)")
+
+    async def _stop_filler(self) -> None:
+        task = self._filler_task
+        self._filler_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            if self.voice is not None:
+                try:
+                    await self.voice.tts.cancel()
+                except Exception:
+                    pass
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
     async def _cancel_active_speech(self) -> None:
         self._speech_cancelled = True
+        await self._stop_filler()
         self.orchestrator.clear_pending_feedback()
         q = self._active_sentence_q
         if q is not None:

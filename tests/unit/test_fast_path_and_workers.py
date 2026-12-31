@@ -415,3 +415,18 @@ async def test_orchestrator_streams_odonato_sentences() -> None:
     assert res.source == "odonato"
     assert spoken == ["Hola Iván.", "¿Cómo estás hoy?"]
     assert res.immediate_text == "Hola Iván. ¿Cómo estás hoy?"
+
+
+def test_step2_turn_manager_timeout_and_chilean_prompt() -> None:
+    from src.audio.turn_manager import VoiceTurnManager
+    from src.cognitive.context_builder import ContextBuilder
+    from src.interfaces.odonato import CognitiveContext
+
+    tm = VoiceTurnManager()
+    assert tm.silence_timeout_s == 0.50
+
+    cb = ContextBuilder()
+    prompt = cb.build_system_prompt(CognitiveContext(person_id="u1"), user_name="Iván")
+    assert "español de Chile" in prompt
+    assert "1 o 2 oraciones" in prompt
+    assert "sin listas" in prompt

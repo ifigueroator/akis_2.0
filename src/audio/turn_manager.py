@@ -26,7 +26,7 @@ class VoiceTurnManager:
     def __init__(
         self,
         sample_rate: int = 16000,
-        silence_timeout_s: float = 1.0,
+        silence_timeout_s: float = 0.50,
         min_speech_s: float = 0.25,
         max_utterance_s: float = 12.0,
         barge_in_frames: int = 3,
