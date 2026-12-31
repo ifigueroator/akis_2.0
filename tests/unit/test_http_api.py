@@ -186,3 +186,47 @@ def test_enroll_endpoint_auth_and_validation() -> None:
     assert r_ok.status_code == 200
     assert r_ok.json()["samples_saved"] == 3
 
+
+def test_tablet_audio_stream_and_rear_camera_skip() -> None:
+    async def fake_health() -> dict:
+        return {"status": "healthy", "components": {}}
+
+    seen_recognize = []
+
+    async def fake_frame(jpeg_bytes: bytes, *, recognize: bool = True) -> dict:
+        seen_recognize.append(recognize)
+        return {"ok": True, "recognized": False, "cam_status": "rear" if not recognize else "no_face"}
+
+    async def fake_stream(pcm_bytes: bytes, sr: int, *, require_wake: bool = False):
+        yield {"type": "heard", "heard": "hola"}
+        yield {"type": "sentence", "text": "Hola po.", "audio_wav_b64": "UklGRg==", "source": "odonato"}
+        yield {"type": "done", "heard": "hola", "reply": "Hola po.", "source": "odonato"}
+
+    app = create_akis_http_app(
+        health_eval_fn=fake_health,
+        api_token="secret-123",
+        tablet_frame_fn=fake_frame,
+        tablet_audio_stream_fn=fake_stream,
+    )
+    client = TestClient(app)
+
+    r_rear = client.post(
+        "/akis/vision/frame?recognize=0",
+        headers={"x-akis-token": "secret-123"},
+        content=b"\xff\xd8\xfftest",
+    )
+    assert r_rear.status_code == 200
+    assert r_rear.json()["cam_status"] == "rear"
+    assert seen_recognize == [False]
+
+    assert client.post("/akis/audio_stream", content=b"1234").status_code == 401
+    r_st = client.post(
+        "/akis/audio_stream?sample_rate=16000",
+        headers={"x-akis-token": "secret-123"},
+        content=b"\x00\x01" * 100,
+    )
+    assert r_st.status_code == 200
+    lines = [ln for ln in r_st.text.strip().splitlines() if ln]
+    assert len(lines) == 3
+    assert '"type": "sentence"' in lines[1]
+

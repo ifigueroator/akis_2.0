@@ -1427,7 +1427,7 @@ class AkisInteractiveCoordinator:
             wf.writeframes(pcm)
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
-    async def process_tablet_frame(self, jpeg_bytes: bytes) -> Dict[str, Any]:
+    async def process_tablet_frame(self, jpeg_bytes: bytes, *, recognize: bool = True) -> Dict[str, Any]:
         """Procesa un fotograma JPEG enviado desde la cámara de la tablet usando el pipeline biométrico."""
         import io
         from PIL import Image, ImageOps
@@ -1437,6 +1437,15 @@ class AkisInteractiveCoordinator:
         self._tablet_last_jpeg_ts = time.monotonic()
         if not self._tablet_mode:
             await self.set_tablet_mode(True)
+
+        if not recognize:
+            sess = self.tablet_sessions.current_session()
+            return {
+                "ok": True,
+                "recognized": bool(sess and sess.display_name),
+                "cam_status": "rear",
+                "user_label": f"Hola, {sess.display_name}" if (sess and sess.display_name) else "Hola",
+            }
 
         if self._turn_lock.locked() or not self.detector or not self.detector.is_ready:
             logger.info(
@@ -1594,6 +1603,121 @@ class AkisInteractiveCoordinator:
             "source": result.get("source", "local"),
             "audio_wav_b64": wav_b64,
         }
+
+    async def process_tablet_audio_stream(
+        self,
+        pcm16_bytes: bytes,
+        sample_rate: int = 16000,
+        *,
+        require_wake: bool = False,
+    ):
+        """Transcribe audio de la tablet y devuelve NDJSON por frase (streaming de TTS)."""
+        self._tablet_last_seen = time.monotonic()
+        if not self._tablet_mode:
+            await self.set_tablet_mode(True)
+        if self.voice is None or not hasattr(self.voice, "stt"):
+            raise RuntimeError("STT no disponible")
+        if not pcm16_bytes or len(pcm16_bytes) < 6400:
+            yield {"type": "done", "heard": "", "reply": "", "source": "local"}
+            return
+
+        from src.audio.vad import EnergyVAD
+        from src.speech.pipeline import _HALLUCINATION_RE
+
+        rms = EnergyVAD.compute_rms(pcm16_bytes)
+        if rms < 250.0:
+            yield {"type": "done", "heard": "", "reply": "", "source": "local"}
+            return
+
+        vad = getattr(self.voice, "vad", None)
+        gate_fn = getattr(vad, "has_speech_content", None)
+        if callable(gate_fn) and not gate_fn(pcm16_bytes, sample_rate, min_voiced_s=0.18):
+            yield {"type": "done", "heard": "", "reply": "", "source": "local"}
+            return
+
+        text = await self.voice.stt.transcribe(pcm16_bytes, sample_rate, "es")
+        text = (text or "").strip()
+        if not text or _HALLUCINATION_RE.match(text):
+            yield {"type": "done", "heard": "", "reply": "", "source": "local"}
+            return
+        if require_wake and hasattr(self.voice, "_matches_wake_word") and not self.voice._matches_wake_word(text):
+            yield {"type": "done", "heard": "", "reply": "", "source": "local"}
+            return
+
+        import re
+        heard_norm = re.sub(r"[^a-záéíóúñ0-9\s]", "", text.lower()).strip()
+        if (
+            self._tablet_last_reply_norm
+            and (time.monotonic() - self._tablet_last_reply_ts) <= 12.0
+            and len(heard_norm) >= 6
+            and heard_norm in self._tablet_last_reply_norm
+        ):
+            logger.info(f"Audio tablet descartado por eco propio: {text!r}")
+            yield {"type": "done", "heard": "", "reply": "", "source": "local"}
+            return
+
+        logger.info(f"Audio tablet stream ({len(pcm16_bytes)}B, rms={rms:.0f}): {text!r}")
+        yield {"type": "heard", "heard": text}
+
+        t_sess = self.tablet_sessions.refresh_current()
+        clean_q = _LEADING_WAKE_RE.sub("", text).strip() or text
+        if _VISION_QUERY_RE.search(clean_q):
+            res = await self.handle_user_text(
+                text,
+                speak=False,
+                use_live_camera_session=False,
+                session_override=t_sess,
+            )
+            reply = (res.get("reply") or "").strip()
+            src = res.get("source", "local")
+            if reply:
+                self._tablet_last_reply_norm = re.sub(r"[^a-záéíóúñ0-9\s]", "", reply.lower()).strip()
+                self._tablet_last_reply_ts = time.monotonic()
+                wav_b64 = await self.synthesize_wav_b64(reply)
+                yield {"type": "sentence", "text": reply, "audio_wav_b64": wav_b64, "source": src}
+            yield {"type": "done", "heard": text, "reply": reply, "source": src}
+            return
+
+        sent_q: asyncio.Queue[Optional[str]] = asyncio.Queue()
+        streamed_any = False
+
+        async def _on_sentence(s: str) -> None:
+            nonlocal streamed_any
+            if s.strip():
+                streamed_any = True
+                await sent_q.put(s.strip())
+
+        async def _run_turn():
+            try:
+                return await self.orchestrator.handle_user_turn(text, t_sess, on_sentence=_on_sentence)
+            finally:
+                await sent_q.put(None)
+
+        async with self._turn_lock:
+            self._last_turn_query = clean_q
+            self._last_turn_user_id = t_sess.person_id if t_sess else None
+            turn_task = asyncio.create_task(_run_turn())
+            parts: List[str] = []
+            while True:
+                item = await sent_q.get()
+                if item is None:
+                    break
+                parts.append(item)
+                wav_b64 = await self.synthesize_wav_b64(item)
+                yield {"type": "sentence", "text": item, "audio_wav_b64": wav_b64, "source": "odonato"}
+            turn_res = await turn_task
+            reply = (turn_res.immediate_text or "").strip()
+            src = turn_res.source
+            if not streamed_any and reply:
+                wav_b64 = await self.synthesize_wav_b64(reply)
+                yield {"type": "sentence", "text": reply, "audio_wav_b64": wav_b64, "source": src}
+            self._last_turn_reply = reply
+            self._last_response_source = src
+            if reply:
+                self._tablet_last_reply_norm = re.sub(r"[^a-záéíóúñ0-9\s]", "", reply.lower()).strip()
+                self._tablet_last_reply_ts = time.monotonic()
+            await self._update_display(DisplayMode.IDLE, "")
+            yield {"type": "done", "heard": text, "reply": reply, "source": src}
 
     async def enroll_user_from_tablet(self, display_name: str, images_b64: List[str]) -> Dict[str, Any]:
         """Enrola un usuario nuevo localmente usando fotogramas capturados desde la tablet."""

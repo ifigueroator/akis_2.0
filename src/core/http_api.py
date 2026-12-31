@@ -40,8 +40,9 @@ def create_akis_http_app(
     kiosk_action_fn: Optional[Callable[[str, Any], Awaitable[Dict[str, Any]]]] = None,
     photos_list_fn: Optional[Callable[[], List[str]]] = None,
     photo_path_fn: Optional[Callable[[str], Optional[Path]]] = None,
-    tablet_frame_fn: Optional[Callable[[bytes], Awaitable[Dict[str, Any]]]] = None,
+    tablet_frame_fn: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
     tablet_audio_fn: Optional[Callable[..., Awaitable[Dict[str, Any]]]] = None,
+    tablet_audio_stream_fn: Optional[Callable[..., Any]] = None,
     enroll_fn: Optional[Callable[[str, List[str]], Awaitable[Dict[str, Any]]]] = None,
 ) -> FastAPI:
     if require_token and not api_token:
@@ -179,6 +180,7 @@ def create_akis_http_app(
     @app.post("/akis/vision/frame")
     async def akis_vision_frame(
         request: Request,
+        recognize: bool = Query(default=True),
         x_akis_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
         _verify_token(x_akis_token)
@@ -188,6 +190,8 @@ def create_akis_http_app(
         if not jpeg_bytes:
             raise HTTPException(status_code=400, detail="Frame vacío")
         try:
+            return await tablet_frame_fn(jpeg_bytes, recognize=recognize)
+        except TypeError:
             return await tablet_frame_fn(jpeg_bytes)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -209,6 +213,30 @@ def create_akis_http_app(
             return await tablet_audio_fn(pcm_bytes, sample_rate, require_wake=require_wake)
         except TypeError:
             return await tablet_audio_fn(pcm_bytes, sample_rate)
+
+    @app.post("/akis/audio_stream")
+    async def akis_audio_stream(
+        request: Request,
+        sample_rate: int = Query(default=16000, ge=8000, le=48000),
+        require_wake: bool = Query(default=False),
+        x_akis_token: Optional[str] = Header(default=None),
+    ) -> StreamingResponse:
+        _verify_token(x_akis_token)
+        if tablet_audio_stream_fn is None:
+            raise HTTPException(status_code=503, detail="Streaming de audio remoto no configurado")
+        pcm_bytes = await request.body()
+        if not pcm_bytes:
+            raise HTTPException(status_code=400, detail="Audio vacío")
+
+        async def _ndjson():
+            async for item in tablet_audio_stream_fn(pcm_bytes, sample_rate, require_wake=require_wake):
+                yield json.dumps(item, ensure_ascii=False) + "\n"
+
+        return StreamingResponse(
+            _ndjson(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/akis/enroll")
     async def akis_enroll(

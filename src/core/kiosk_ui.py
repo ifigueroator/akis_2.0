@@ -389,6 +389,10 @@ let tabletPreRoll = [];
 let tabletWakeLock = null;
 let currentTabletAudio = null;
 let currentTabletAudioUrl = null;
+let tabletAudioQueue = [];
+let tabletVolume = 0.5;
+let tabletLastFrameSentAt = 0;
+let tabletCamStatus = "unknown";
 let tabletWorkletNode = null;
 let tabletEventSource = null;
 let tabletFacingMode = "user";
@@ -505,6 +509,10 @@ function renderState(data) {
   document.getElementById("feedbackState").textContent = k.feedback_state || "";
 
   const vol = k.volume_percent != null ? k.volume_percent : 50;
+  tabletVolume = Math.max(0.05, Math.min(1.0, vol / 100.0));
+  if (currentTabletAudio) {
+    try { currentTabletAudio.volume = tabletVolume; } catch (e) {}
+  }
   document.getElementById("volFill").style.width = vol + "%";
   document.getElementById("volPct").textContent = vol + "%";
 
@@ -597,6 +605,7 @@ async function sendChat(ev) {
 }
 
 function stopTabletAudio() {
+  tabletAudioQueue = [];
   if (currentTabletAudio) {
     try {
       currentTabletAudio.pause();
@@ -630,10 +639,21 @@ function loadAudioPrefs() {
   if (w && document.getElementById("wakeOnlyToggle")) document.getElementById("wakeOnlyToggle").checked = (w === "1");
 }
 
-function playBase64Wav(b64) {
-  if (!b64) return;
+function playNextTabletWav() {
+  if (!tabletAudioQueue.length) {
+    tabletMuteUntil = Date.now() + 700;
+    setTimeout(() => {
+      if (!tabletAudioQueue.length && !currentTabletAudio) {
+        tabletPlayingAudio = false;
+        tabletSpeaking = false;
+        tabletPcmChunks = [];
+      }
+    }, 700);
+    return;
+  }
+  const b64 = tabletAudioQueue.shift();
+  if (!b64) return playNextTabletWav();
   try {
-    stopTabletAudio();
     tabletPlayingAudio = true;
     tabletSpeaking = false;
     tabletPcmChunks = [];
@@ -642,6 +662,7 @@ function playBase64Wav(b64) {
     for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
     const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
     const audio = new Audio(url);
+    audio.volume = tabletVolume;
     currentTabletAudio = audio;
     currentTabletAudioUrl = url;
     let settled = false;
@@ -655,19 +676,28 @@ function playBase64Wav(b64) {
         try { URL.revokeObjectURL(url); } catch (e) {}
         currentTabletAudioUrl = null;
       }
-      tabletMuteUntil = Date.now() + 900;
-      setTimeout(() => {
-        tabletPlayingAudio = false;
-        tabletSpeaking = false;
-        tabletPcmChunks = [];
-      }, 900);
+      playNextTabletWav();
     };
     audio.onended = done;
     audio.onerror = done;
     audio.play().catch(done);
   } catch (e) {
-    tabletPlayingAudio = false;
+    playNextTabletWav();
   }
+}
+
+function enqueueTabletWav(b64) {
+  if (!b64) return;
+  tabletAudioQueue.push(b64);
+  if (!currentTabletAudio) {
+    playNextTabletWav();
+  }
+}
+
+function playBase64Wav(b64) {
+  if (!b64) return;
+  stopTabletAudio();
+  enqueueTabletWav(b64);
 }
 
 function downsampleTo16k(float32Arr, inRate) {
@@ -709,13 +739,41 @@ async function flushTabletAudio() {
   try {
     await sendTabletFrameSync();
     const wakeOnly = document.getElementById("wakeOnlyToggle")?.checked ? "1" : "0";
-    const res = await apiFetch("/akis/audio?sample_rate=16000&require_wake=" + wakeOnly, {
+    const res = await apiFetch("/akis/audio_stream?sample_rate=16000&require_wake=" + wakeOnly, {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
       body: merged.buffer
     });
-    const data = await res.json();
-    if (data.audio_wav_b64) playBase64Wav(data.audio_wav_b64);
+    if (res.body && res.body.getReader) {
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let liveReply = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const ev = JSON.parse(line);
+            if (ev.type === "heard" && ev.heard) {
+              document.getElementById("queryText").textContent = "Tú: " + ev.heard;
+            } else if (ev.type === "sentence") {
+              liveReply = (liveReply ? liveReply + " " : "") + (ev.text || "");
+              document.getElementById("replyText").textContent = liveReply;
+              document.getElementById("modeTitle").textContent = "HABLANDO";
+              if (ev.audio_wav_b64) enqueueTabletWav(ev.audio_wav_b64);
+            } else if (ev.type === "done" && ev.reply) {
+              document.getElementById("replyText").textContent = ev.reply;
+            }
+          } catch (e) {}
+        }
+      }
+    }
     await refreshStatus();
   } catch (e) {
     console.error("Error audio tablet:", e);
@@ -760,17 +818,21 @@ function sendTabletFrameSync() {
     tabletCanvas.toBlob(async (blob) => {
       if (!blob || !tabletActive) return resolve();
       try {
-        const res = await apiFetch("/akis/vision/frame", {
+        const recParam = tabletFacingMode === "environment" ? "0" : "1";
+        const res = await apiFetch("/akis/vision/frame?recognize=" + recParam, {
           method: "POST",
           headers: { "Content-Type": "image/jpeg" },
           body: blob
         });
+        tabletLastFrameSentAt = Date.now();
         const data = await res.json();
         if (data.user_label) {
           document.getElementById("userLabel").textContent = data.user_label;
         }
         if (data.cam_status && tabletVideo) {
-          tabletVideo.className = "cam-preview active cam-" + data.cam_status;
+          tabletCamStatus = data.cam_status;
+          const rearCls = tabletFacingMode === "environment" ? " rear" : "";
+          tabletVideo.className = "cam-preview active" + rearCls + " cam-" + data.cam_status;
         }
       } catch (e) {}
       resolve();
@@ -779,6 +841,9 @@ function sendTabletFrameSync() {
 }
 
 function sendTabletFrame() {
+  const isRear = tabletFacingMode === "environment";
+  const minInterval = (isRear || tabletCamStatus === "recognized") ? 10000 : 2500;
+  if (Date.now() - tabletLastFrameSentAt < minInterval) return;
   sendTabletFrameSync();
 }
 
@@ -986,7 +1051,7 @@ function handleAudioFrame(input, sampleRate) {
     tabletSpeechFrames = 0;
     tabletPcmChunks.push(pcm16);
     if (!tabletSilenceSince) tabletSilenceSince = now;
-    if (now - tabletSilenceSince > 800 || now - tabletSpeechStart > 9000) {
+    if (now - tabletSilenceSince > 520 || now - tabletSpeechStart > 9000) {
       tabletSpeaking = false;
       tabletSilenceSince = 0;
       flushTabletAudio();

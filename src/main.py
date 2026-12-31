@@ -389,6 +389,7 @@ async def run_daemon(settings: Optional[AkisSettings] = None) -> None:
             photo_path_fn=coordinator.get_vision_photo_path,
             tablet_frame_fn=coordinator.process_tablet_frame,
             tablet_audio_fn=coordinator.process_tablet_audio,
+            tablet_audio_stream_fn=coordinator.process_tablet_audio_stream,
             enroll_fn=coordinator.enroll_user_from_tablet,
         )
         uv_config = uvicorn.Config(app, host=cfg.akis_http_host, port=cfg.akis_http_port, log_level="warning")
