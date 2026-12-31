@@ -394,7 +394,7 @@ async def test_orchestrator_streams_odonato_sentences() -> None:
     orch = ConversationOrchestrator(
         router=QueryRouter(),
         local_ai=local_ai,
-        bridge=bridge,
+        cognitive_bridge=bridge,
         remote_tasks=remote_tasks,
         is_odonato_online_fn=lambda: True,
         prefer_remote_when_online=True,
