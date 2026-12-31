@@ -139,6 +139,7 @@ async def test_recall_no_results_broaden_and_cancel_and_auto_save(tmp_path: Path
         )
         assert "cazuela de pollo" in r_rato.immediate_text
         r_moment = await orch.handle_user_turn("¿Qué hablamos hace un momento?", sess)
-        assert "cazuela de pollo" in r_moment.immediate_text
+        assert "de hoy" in r_moment.immediate_text
+        assert "qué cocinar mañana" in r_moment.immediate_text
     finally:
         await cache.close()
